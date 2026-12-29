@@ -1,0 +1,861 @@
+import java.io.File
+import org.gradle.api.GradleException
+import org.gradle.testing.jacoco.tasks.JacocoReport
+
+dependencies {
+    api implLibraries.jacksonCore
+    api implLibraries.brackit
+    api implLibraries.slf4jApi
+    api implLibraries.gson
+    api implLibraries.jspecify
+    api implLibraries.caffeine
+    api implLibraries.tink
+    api implLibraries.fastUtil
+    api implLibraries.roaringbitmap
+    implementation implLibraries.integercompression
+    implementation implLibraries.zeroAllocationHashing
+
+    runtimeOnly implLibraries.logbackClassic
+    runtimeOnly implLibraries.logbackCore
+
+    testImplementation implLibraries.xmlunit
+    testImplementation testLibraries.junitJupiterApi
+    testImplementation testLibraries.junitJupiterEngine
+    testImplementation testLibraries.junitJupiterParams
+    testImplementation testLibraries.junitVintageEngine
+    testImplementation testLibraries.junitPlatformLauncher
+    testImplementation testLibraries.mockitoCore
+    testImplementation testLibraries.byteBuddy
+    testImplementation testLibraries.byteBuddyAgent
+    testImplementation testLibraries.jsonassert
+    testImplementation testLibraries.assertjCore
+    // jackson-databind provides ObjectMapper/JsonNode for semantic round-trip comparison in
+    // JsonCorrectnessSweepTest (key-order-insensitive objects, order-sensitive arrays, exact
+    // BigInteger/BigDecimal numeric fidelity). Pinned to match the declared jackson-core 2.18.2.
+    testImplementation 'com.fasterxml.jackson.core:jackson-databind:2.23.1'
+    // Property-based testing (generative round-trip / revision-immutability / oracle properties).
+    testImplementation testLibraries.jqwik
+    // Already on the test RUNTIME classpath above; promoted to compile scope so a test can attach a
+    // ListAppender and assert that a failure was actually LOGGED. AsyncFlushFailurePathTest needs
+    // that: a background flush whose throwable is stored but never printed is the defect it guards.
+    testImplementation implLibraries.logbackClassic
+    testImplementation implLibraries.logbackCore
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Mutation testing (PIT) — run manually or from the mutation-testing workflow:
+//   ./gradlew :sirix-core:pitest
+// Scoped to a curated set of correctness-critical, fast-to-test classes; a
+// whole-module run would take hours. The mutation score measures how much of
+// the code the tests actually ASSERT on (not just execute) — a surviving
+// mutant is a code change no test noticed.
+// ═══════════════════════════════════════════════════════════════════════════
+apply plugin: 'info.solidsoft.pitest'
+
+pitest {
+    pitestVersion = '1.30.2'
+    junit5PluginVersion = '1.2.3'
+    targetClasses = [
+        'io.sirix.diff.JsonDiffSerializer',
+        'io.sirix.access.trx.RevisionEpochTracker',
+        'io.sirix.cache.ShardedPageCache',
+    ]
+    // DETERMINISTIC tests only: PIT requires a suite that is green without mutation, so
+    // randomly-seeded exploration (JsonModelBasedOracleRandomTest, the jqwik property tests)
+    // must stay out — a random run can legitimately fail by finding a real, unknown bug,
+    // which would abort the whole mutation analysis in the coverage phase.
+    targetTests = [
+        'io.sirix.diff.JsonDiffSerializerStaleTupleRegressionTest',
+        'io.sirix.access.trx.RevisionEpochTrackerWatermarkSafetyTest',
+        'io.sirix.cache.ShardedPageCacheInvariantStressTest',
+        'io.sirix.property.JsonModelBasedOracleTest',
+    ]
+    threads = 2
+    timestampedReports = false
+    outputFormats = ['HTML', 'XML']
+    // The forked minion JVMs must mirror the test task's flags: preview class files and the
+    // module opens the storage engine needs.
+    jvmArgs = ['--enable-preview',
+               '--add-modules=jdk.incubator.vector',
+               '--add-exports=java.base/jdk.internal.ref=ALL-UNNAMED',
+               '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED',
+               '--add-exports=jdk.unsupported/sun.misc=ALL-UNNAMED',
+               '--add-opens=java.base/java.lang=ALL-UNNAMED',
+               '--add-opens=java.base/java.nio=ALL-UNNAMED',
+               '--add-opens=java.base/sun.nio.ch=ALL-UNNAMED',
+               '--enable-native-access=ALL-UNNAMED',
+               '-XX:MaxDirectMemorySize=1g',
+               // Short stress windows per mutant: the invariant harnesses detect violations
+               // quickly, and the full 1.5s window × hundreds of mutants would take hours.
+               '-Dsirix.stress.run.millis=200']
+    // Stress-style tests time-box themselves; give mutants headroom before being killed as
+    // timeouts so slow-but-killed mutants are not misreported.
+    timeoutConstInMillis = 30000
+}
+
+description = 'SirixDB is a hybrid on-disk and in-memory document oriented, versioned database system. It has a ' +
+        'lightweight buffer manager, stores everything in a huge persistent and durable tree and allows efficient ' +
+        'reconstruction of every revision. Furthermore, SirixDB implements change tracking, diffing and supports time travel queries.'
+
+jar {
+    manifest {
+        attributes('Main-Class': 'org.sirix.utils.CommandoLineExplorer')
+    }
+}
+
+// Expose compiled test classes (Holder, JsonTestHelper, IteratorTester, ...) to sibling
+// modules. Gradle 9+ no longer lets you reach `project(':x').sourceSets.test.output`
+// via project() in another module's dependencies block, so the historical short form
+// breaks. Publish a classifier="tests" jar through a named consumable configuration
+// instead — works on Gradle 8/9/10 alike.
+configurations {
+    testArtifacts
+}
+
+tasks.register('testJar', Jar) {
+    archiveClassifier = 'tests'
+    // Only compiled test classes — not src/test/resources, which contains
+    // multi-GB benchmark datasets (cityofchicago.json) that would blow past
+    // the zip 4 GB limit and are not needed by downstream test consumers.
+    from sourceSets.test.output.classesDirs
+    dependsOn testClasses
+}
+
+artifacts {
+    testArtifacts tasks.named('testJar')
+}
+
+test {
+    // Inline fault injection redefines shared hot classes; run those isolated suites last.
+    systemProperty 'junit.jupiter.testclass.order.default', 'org.junit.jupiter.api.ClassOrderer$OrderAnnotation'
+    systemProperty 'sirix.changelog.workDiag', System.getProperty('sirix.changelog.workDiag', 'true')
+    systemProperty 'sirix.projection.segmentDiag', System.getProperty('sirix.projection.segmentDiag', 'true')
+    // Partition the existing test task rather than copying its JVM flags, engine configuration,
+    // or diagnostic properties into new tasks. Without this property existing test selection
+    // is unchanged. Complementary class-file filters cover every current and future test class
+    // exactly once within each platform's partition, keeping nested property classes together.
+    def coreTestLane = providers.gradleProperty('coreTestLane').orNull
+    def hotPropertyClasses = 'io/sirix/index/hot/HOTStructuralPropertyTest*.class'
+    // The macOS, Windows and Linux ARM lanes run with -PexcludeHeavyTests, which removes most of
+    // the HOT property work, so the hot-property cut above is lopsided there. They cut on the
+    // io.sirix.index package tree instead; the Linux x86 "remaining" set is cut the same way, with
+    // the HOT property classes (which live in that tree) taken out of its index side.
+    // docs/CI_CORE_HEADROOM.md owns the measurements. Only this task is partitioned; its isolated
+    // prerequisite test tasks still run in every lane.
+    def indexPackageClasses = 'io/sirix/index/**/*.class'
+    if (coreTestLane == 'hot-property') {
+        include hotPropertyClasses
+    } else if (coreTestLane == 'remaining') {
+        exclude hotPropertyClasses
+    } else if (coreTestLane == 'remaining-index') {
+        include indexPackageClasses
+        exclude hotPropertyClasses
+    } else if (coreTestLane == 'index') {
+        include indexPackageClasses
+    } else if (coreTestLane == 'non-index') {
+        // Also the Linux non-index shard: the HOT property classes sit in the index tree.
+        exclude indexPackageClasses
+    } else if (coreTestLane != null) {
+        throw new GradleException("Unknown coreTestLane '${coreTestLane}'; expected hot-property, remaining, " +
+            "remaining-index, index or non-index")
+    }
+
+    useJUnitPlatform {
+        // The cross-platform CI lanes exclude soak-style suites that cannot fit the
+        // runner budget there; Linux x86 CI runs everything.
+        if (project.hasProperty('excludeHeavyTests')) {
+            excludeTags 'heavy'
+        }
+    }
+
+    // HOT fragment-merge / eviction / split counters are OFF in production: they sit on the default
+    // read path and inside a per-entry commit loop, so they are gated behind a static-final flag
+    // that folds the branch away entirely. The suites asserting on them need the flag ON — and they
+    // ASSERT it is on rather than trusting it, because with the gate off every counter reads zero
+    // and "zero walked past a complete dump" from a disabled instrument is indistinguishable from
+    // the same reading from a healthy one. This line is the "provide" half of assert-and-provide.
+    // An explicit -Dsirix.hot.mergeDiag=false still wins, so the gated-off path stays testable.
+    systemProperty 'sirix.hot.mergeDiag', System.getProperty('sirix.hot.mergeDiag', 'true')
+    systemProperty 'sirix.validTime.scanDiag', System.getProperty('sirix.validTime.scanDiag', 'true')
+    systemProperty 'sirix.replay.workDiag', System.getProperty('sirix.replay.workDiag', 'true')
+
+    // Same assert-and-provide contract for the page-section diagnostic: PageSectionDiagCountersTest
+    // asserts the gate is on, this line provides it. The gate is a static-final read at class init
+    // (it sits inside the page serializer's hot pre-scan and must fold away in production), so a test
+    // cannot switch it on for itself once PageKind has loaded. An explicit
+    // -Dsirix.pageSectionDiag=false still wins, so the gated-off path stays testable.
+    systemProperty 'sirix.pageSectionDiag', System.getProperty('sirix.pageSectionDiag', 'true')
+
+    // The per-tag string-region census is a SUB-gate of the line above, and it needs its own half of
+    // the same contract: StringRegionTagCensusTest asserts PageSectionDiag.STRING_TAG_DIAG is on
+    // before it compares a per-tag census against the region's encoded length. Both gates are
+    // static-final reads (the sub-gate also sizes the per-tag table, so "off" means no footprint at
+    // all), so the suite cannot switch this on for itself either. An explicit
+    // -Dsirix.pageSectionDiag.stringTags=false still wins, so the gated-off path stays testable.
+    systemProperty 'sirix.pageSectionDiag.stringTags', System.getProperty('sirix.pageSectionDiag.stringTags', 'true')
+
+    // Same assert-and-provide contract again, for the LZ77 dispatch counters:
+    // CompressedBlockDecodeTakesTheNativePathTest asserts that a decode reaches the C decoder rather
+    // than silently taking the 5.6x-slower Java one, and the ONLY way to observe which ran is these
+    // counters. They are a static-final read at class init inside the decoder's dispatch, so the test
+    // cannot switch them on for itself; without this line it SKIPS, and a guard that skips is a guard
+    // that is not guarding. An explicit -Dsirix.lz77Codec.diag.counters=false still wins.
+    systemProperty 'sirix.lz77Codec.diag.counters', System.getProperty('sirix.lz77Codec.diag.counters', 'true')
+
+    // Add async-profiler if ASYNC_PROFILER env var is set
+    // Usage: ASYNC_PROFILER=/path/to/async-profiler PROFILE_EVENT=cpu|alloc PROFILE_OUTPUT=/tmp/profile.txt ./gradlew test
+    def profilerPath = System.getenv("ASYNC_PROFILER")
+    def profileEvent = System.getenv("PROFILE_EVENT") ?: "cpu"
+    def profileOutput = System.getenv("PROFILE_OUTPUT") ?: "/tmp/sirix-profile.html"
+    
+    // JFR profiling: set JFR_PROFILE=1 to enable
+    def jfrProfile = System.getenv("JFR_PROFILE")
+    def jfrOutput = System.getenv("JFR_OUTPUT") ?: "/tmp/sirix-flight.jfr"
+    
+    def baseArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '-XX:+EnableDynamicAgentLoading',
+        '-XX:+UnlockDiagnosticVMOptions',
+        '-XX:+DebugNonSafepoints',
+    ]
+
+    // Mockito inline mock-maker requires Byte-Buddy to install a JVM agent. Under JDK 24+
+    // the self-attach is restricted; passing -javaagent at JVM start-up bypasses this.
+    // Resolve at task execution time so the testRuntimeClasspath is fully resolved.
+    doFirst {
+        def byteBuddyAgentJar = configurations.testRuntimeClasspath.find {
+            it.name.startsWith('byte-buddy-agent')
+        }
+        if (byteBuddyAgentJar != null) {
+            jvmArgs += ["-javaagent:${byteBuddyAgentJar.absolutePath}"]
+        }
+    }
+
+    if (profilerPath) {
+        baseArgs.add("-agentpath:${profilerPath}/lib/libasyncProfiler.so=start,event=${profileEvent},file=${profileOutput}")
+        println "Async-profiler enabled: event=${profileEvent}, output=${profileOutput}"
+    }
+    
+    if (jfrProfile) {
+        baseArgs.add("-XX:StartFlightRecording=duration=120s,filename=${jfrOutput},settings=profile")
+        println "JFR profiling enabled: output=${jfrOutput}"
+    }
+    
+    jvmArgs = baseArgs
+    // The HOT soak test (hot.soak.run) sustains thousands of mutating revisions + concurrent
+    // readers; give its fork more heap. Normal test runs are unaffected.
+    if (System.getProperty('hot.soak.run') == 'true') {
+        maxHeapSize = System.getProperty('hot.soak.heap', '8g')
+        systemProperty 'hot.soak.run', 'true'
+        ['hot.soak.perRev', 'hot.soak.revs', 'hot.soak.readers', 'hot.soak.validateEvery',
+         'hot.soak.heap', 'hot.soak.seed', 'hot.soak.index',
+         'sirix.allocator.maxSize'].each { k -> if (System.getProperty(k) != null) systemProperty k, System.getProperty(k) }
+        // An OOM in a forked soak worker otherwise leaves the JVM hung indefinitely (the test
+        // never returns, gradle waits forever). Exit immediately and capture a heap dump so the
+        // run fails fast and the leak is diagnosable.
+        jvmArgs += ["-XX:+ExitOnOutOfMemoryError",
+                    "-XX:+HeapDumpOnOutOfMemoryError",
+                    "-XX:HeapDumpPath=${System.getenv('TMPDIR') ?: '/tmp'}/soak-oom.hprof"]
+    }
+    // Pass through diagnostic system properties
+    // Opt-in Chicago-corpus scale gate (see ChicagoImportAndParallelTraversalTest)
+    systemProperty "sirix.chicago.run", System.getProperty("sirix.chicago.run", "false")
+    // Opt-in crash-injection durability gate (see CrashRecoveryInjectionTest)
+    systemProperty "sirix.crash.run", System.getProperty("sirix.crash.run", "false")
+    systemProperty "sirix.crash.iterations", System.getProperty("sirix.crash.iterations", "25")
+    systemProperty "sirix.debug.path.summary", System.getProperty("sirix.debug.path.summary", "false")
+    systemProperty "sirix.debug.leak.diagnostics", System.getProperty("sirix.debug.leak.diagnostics", "false")
+    systemProperty "sirix.debug.memory.leaks", System.getProperty("sirix.debug.memory.leaks", "false")
+    systemProperty "sirix.debug.pin.counts", System.getProperty("sirix.debug.pin.counts", "false")
+    
+    // LZ4 decompression mode: safe mode is actually faster in LZ4 1.9.x
+    // Fast mode was deprecated and may be slower due to internal safety checks
+    // Enable fast mode (for testing only): ./gradlew test -Plz4.fast=true
+    def useFastLz4 = project.hasProperty('lz4.fast')
+    systemProperty "sirix.lz4.fast.decompress", useFastLz4.toString()
+    systemProperty "sirix.lz77Codec.native.disable", System.getProperty("sirix.lz77Codec.native.disable", "false")
+    // Structural-column kill switches — forwarded so a run can A/B a column off and confirm
+    // the page still round-trips with its keys inline.
+    ['sirix.parentKeyColumn.disable',
+     'sirix.pathNodeKeyColumn.disable',
+     'sirix.rightSiblingKeyColumn.enable'].each { k -> systemProperty k, System.getProperty(k, "false") }
+    // HOT trie flags still referenced in source — forward from Gradle CLI to test JVM.
+    systemProperty "hot.strict.validate", System.getProperty("hot.strict.validate", "false")
+    systemProperty "hot.bisect.i8", System.getProperty("hot.bisect.i8", "false")
+    systemProperty "hot.bisect.from", System.getProperty("hot.bisect.from", "0")
+    systemProperty "hot.bisect.to", System.getProperty("hot.bisect.to", "600")
+    systemProperty "hot.dump.at", System.getProperty("hot.dump.at", "-1")
+    systemProperty "hot.debug.phase4", System.getProperty("hot.debug.phase4", "false")
+    systemProperty "hot.formal.verify", System.getProperty("hot.formal.verify", "false")
+    systemProperty "hot.strict.phase5e", System.getProperty("hot.strict.phase5e", "false")
+    systemProperty "hot.trace.persistent", System.getProperty("hot.trace.persistent", "false")
+    systemProperty "hot.strict.phase7f", System.getProperty("hot.strict.phase7f", "false")
+    systemProperty "hot.strict.phase7h", System.getProperty("hot.strict.phase7h", "false")
+    systemProperty "hot.strict.phase7j", System.getProperty("hot.strict.phase7j", "false")
+    systemProperty "hot.strict.phase7k", System.getProperty("hot.strict.phase7k", "false")
+    systemProperty "hot.strict.phase7q.commitroot", System.getProperty("hot.strict.phase7q.commitroot", "false")
+    systemProperty "hot.strict.phase7q.postcommit", System.getProperty("hot.strict.phase7q.postcommit", "false")
+    systemProperty "hot.strict.phase7r.routeverify", System.getProperty("hot.strict.phase7r.routeverify", "false")
+    systemProperty "hot.strict.phase7s.split", System.getProperty("hot.strict.phase7s.split", "true")
+    systemProperty "hot.strict.phase7t.monotone.probe", System.getProperty("hot.strict.phase7t.monotone.probe", "false")
+    systemProperty "hot.strict.phase7t.betamixed.probe", System.getProperty("hot.strict.phase7t.betamixed.probe", "false")
+    systemProperty "hot.strict.phase7t.crossroute.probe", System.getProperty("hot.strict.phase7t.crossroute.probe", "false")
+    systemProperty "hot.strict.phase7t.subsetroute.probe", System.getProperty("hot.strict.phase7t.subsetroute.probe", "false")
+    systemProperty "hot.strict.phase7t.perkey.probe", System.getProperty("hot.strict.phase7t.perkey.probe", "false")
+    systemProperty "hot.strict.phase7t10.perkey.probe", System.getProperty("hot.strict.phase7t10.perkey.probe", "false")
+    systemProperty "hot.strict.phase7t11.perkey.probe", System.getProperty("hot.strict.phase7t11.perkey.probe", "false")
+    systemProperty "hot.debug.i6trace", System.getProperty("hot.debug.i6trace", "")
+    systemProperty "hot.diag.selfHealDetail", System.getProperty("hot.diag.selfHealDetail", "false")
+    systemProperty "hot.diag.postHandlerValidate", System.getProperty("hot.diag.postHandlerValidate", "false")
+    systemProperty "hot.diag.directionOneFallback", System.getProperty("hot.diag.directionOneFallback", "false")
+    // Forward ALL hot.* system properties from the gradle JVM to the forked test JVM so that
+    // ad-hoc -Dhot.diag.* debug flags reach the code under test without needing to whitelist each
+    // one here (the individual entries above are kept for clarity / defaults but are redundant
+    // with this pattern). Mirrors the root build.gradle's sirix.* forwarding.
+    System.properties.findAll { it.key.startsWith("hot.") }.each { k, v -> systemProperty k, v }
+
+    // Show test output for diagnostics
+    testLogging {
+        showStandardStreams = true
+        exceptionFormat = 'full'
+    }
+}
+
+// Run only the three fork-heavy recovery harnesses. The normal test task also depends on
+// unrelated startup and allocation checks, which have their own PR lanes.
+def durabilityTest = tasks.register('durabilityTest', Test) {
+    group = 'verification'
+    description = 'Exercises commit durability and recovery with -Dsirix.crash.run=true.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter {
+        includeTestsMatching 'io.sirix.crash.PowerLossSimulationTest'
+        includeTestsMatching 'io.sirix.crash.CrashRecoveryInjectionTest'
+        includeTestsMatching 'io.sirix.index.aggregate.DerivedIndexCrashRecoveryTest'
+    }
+}
+
+def validTimeDisabledLookupCacheTest = tasks.register('validTimeDisabledLookupCacheTest', Test) {
+    group = 'verification'
+    description = 'Checks valid-time revision reuse with the HOT lookup cache disabled in a separate JVM.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter {
+        includeTestsMatching 'io.sirix.index.interval.ValidTimeDisabledLookupCacheTest'
+    }
+}
+
+// Inline Mockito mocks in sibling suites retransform real storage classes and allocate in their
+// interception prologues. Measure production dictionary, HOT bound-seek, name-index recheck and
+// page-envelope allocation bounds in a clean JVM.
+def dictionaryReadViewAllocationTest = tasks.register('dictionaryReadViewAllocationTest', Test) {
+    group = 'verification'
+    description = 'Checks dictionary read-view, HOT bound-seek, name-index and page-envelope allocation bounds in a separate JVM.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    testLogging {
+        events 'failed'
+        exceptionFormat = 'full'
+    }
+    filter {
+        includeTestsMatching 'io.sirix.index.projection.GlobalValueDictionaryReadViewMissPathTest'
+        includeTestsMatching 'io.sirix.budget.HOTBoundSeekAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.page.HOTLeafRefusalAllocationTest'
+        includeTestsMatching 'io.sirix.index.name.NameIndexRecheckAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.page.PageEnvelopeAllocationTest'
+    }
+}
+
+// CONV-306, the no-top-tier lane: an exact-zero allocation budget whose path allocates nothing as
+// written is measured without a top compilation tier, so the counter reads allocation as the code
+// writes it and no compile request resolves string constants on the measuring thread.
+def zeroAllocationBudgetTest = tasks.register('zeroAllocationBudgetTest', Test) {
+    group = 'verification'
+    description = 'Checks exact-zero and paired HOT allocation budgets in a clean JVM without a top-tier compiler.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    testLogging {
+        events 'failed'
+        exceptionFormat = 'full'
+    }
+    filter {
+        // Paired HOT puts must not count one-off top-tier compile-request allocations.
+        includeTestsMatching 'io.sirix.budget.HotWriterLeafRetentionAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.budget.ZeroAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.budget.DiffReadWorkObservationAllocationTest'
+        includeTestsMatching 'io.sirix.service.json.serialize.DiffReadWireAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.service.json.serialize.NodeRevisionAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.budget.CommitTimestampProbeAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.budget.OwnHashAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.access.trx.node.xml.XmlHashFoldAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.budget.InlineSlotCopyAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.budget.LifecycleLockAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.budget.ValidTimeTimestampAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.service.validtime.ValidTimeSplitAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.cache.CompactImageAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.cache.PressureReliefAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.page.pax.RegionTableInstallAllocationTest'
+        includeTestsMatching 'io.sirix.cache.ScratchLeaseTest'
+        includeTestsMatching 'io.sirix.diff.JsonDiffSidecarIdentityAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.io.bytepipe.JavaLz4BlockDecoderAllocationTest'
+        includeTestsMatching 'io.sirix.index.hot.NarrowSubsetSearchAllocationTest'
+        includeTestsMatching 'io.sirix.index.hot.HOTSubInsertAllocationTest'
+    }
+}
+
+// CONV-306, the drained top-tier lane: these classes keep a top tier, because their exact zero, or a
+// bounded budget measured in the same JVM, holds only in top-tier code. With blocking compilation,
+// the instrument observes a completed top-tier workload entry and a quiescent warm-up round before
+// the first measured window opens.
+def topTierAllocationBudgetTest = tasks.register('topTierAllocationBudgetTest', Test) {
+    group = 'verification'
+    description = 'Checks allocation budgets whose zero holds only in top-tier code, in a clean JVM.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    testLogging {
+        events 'failed'
+        exceptionFormat = 'full'
+    }
+    filter {
+        includeTestsMatching 'io.sirix.cache.FrameReuseAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.index.hot.HOTCommitAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.index.hot.page.HOTLeafLookupAllocationTest'
+        includeTestsMatching 'io.sirix.index.hot.page.HOTNodeLookupAllocationTest'
+        includeTestsMatching 'io.sirix.page.HOTLeafCodecAllocationTest'
+    }
+}
+
+// The HOT classes of the drained lane above, with narrow vectors; CONV-306's drained lane
+// needs blocking compilation here too, which this fork already has.
+def hotLeafNarrowVectorAllocationTest = tasks.register('hotLeafNarrowVectorAllocationTest', Test) {
+    group = 'verification'
+    description = 'Checks HOT lookup, codec and commit allocations with 128-bit HotSpot vectors in a clean JVM.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    testLogging {
+        events 'failed'
+        exceptionFormat = 'full'
+    }
+    filter {
+        includeTestsMatching 'io.sirix.index.hot.HOTCommitAllocationBudgetTest'
+        includeTestsMatching 'io.sirix.page.HOTLeafCodecAllocationTest'
+        includeTestsMatching 'io.sirix.index.hot.page.HOTLeafLookupAllocationTest'
+        includeTestsMatching 'io.sirix.index.hot.page.HOTNodeLookupAllocationTest'
+    }
+}
+
+// CONV-310: a processor with 128-bit vectors runs another form of the HOT kernels, so the suites that
+// define their answers run at that width too. A JVM of its own: the allocation forks stay clean.
+def hotNarrowVectorEquivalenceTest = tasks.register('hotNarrowVectorEquivalenceTest', Test) {
+    group = 'verification'
+    description = 'Checks the answers of the HOT index kernels with 128-bit vectors.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter {
+        includeTestsMatching 'io.sirix.utils.NativeVectorsTest'
+        includeTestsMatching 'io.sirix.index.hot.SubsetSearchPropertyTest'
+        includeTestsMatching 'io.sirix.index.hot.SparsePartialKeysTest'
+        includeTestsMatching 'io.sirix.index.hot.ByteLaneSearchTest'
+        includeTestsMatching 'io.sirix.index.hot.HOTLeafPageTest'
+        includeTestsMatching 'io.sirix.index.hot.page.HOTIndirectPageTest'
+        includeTestsMatching 'io.sirix.index.hot.page.HOTGatherPublicationTest'
+        includeTestsMatching 'io.sirix.index.hot.page.HOTNodeRoutingPropertyTest'
+        includeTestsMatching 'io.sirix.index.hot.page.HOTNavigationPropertyTest'
+    }
+}
+
+// TXN-907 clause 5: the descendant-count allocation budget counts allocation as the code writes it,
+// in a clean JVM with escape analysis and the Graal JIT off as in CONV-302's allocation legs (the
+// Unlock flag makes -UseJVMCICompiler a no-op on a HotSpot build without JVMCI). Planned until
+// descendant-count steps 2 and 3 land (io.sirix.counts.CountSteps); until then it reports skipped.
+def descendantCountAllocationTest = tasks.register('descendantCountAllocationTest', Test) {
+    group = 'verification'
+    description = 'Checks the TXN-907 clause 5 descendant-count allocation budget in a clean JVM.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter {
+        includeTestsMatching 'io.sirix.budget.DescendantCountAllocationBudgetTest'
+    }
+}
+
+def storageEpochStoreIdentityTest = tasks.register('storageEpochStoreIdentityTest', Test) {
+    group = 'verification'
+    description = 'Checks rotating and plain stores byte-for-byte with deterministic codec selection.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter {
+        includeTestsMatching 'io.sirix.access.trx.page.StorageEpochStoreIdentityTest'
+        includeTestsMatching 'io.sirix.access.trx.page.StorageEpochDifferentialTest'
+        includeTestsMatching 'io.sirix.access.trx.page.StorageEpochFsstInlineDecisionTest'
+    }
+}
+
+def configurationStartupTest = tasks.register('configurationStartupTest', Test) {
+    group = 'verification'
+    description = 'Checks effective process startup configuration in an isolated JVM.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter { includeTestsMatching 'io.sirix.access.ConfigurationStartupTest' }
+}
+
+def allocatorColdStartupTest = tasks.register('allocatorColdStartupTest', Test) {
+    group = 'verification'
+    description = 'Checks pre-database allocator startup from the launcher cap in a fresh JVM.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter { includeTestsMatching 'io.sirix.access.AllocatorColdStartupTest' }
+}
+
+def cleanerStartupTest = tasks.register('cleanerStartupTest', Test) {
+    group = 'verification'
+    description = 'Checks first Cleaner registration without inheriting application thread context.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter { includeTestsMatching 'io.sirix.utils.CleanerStartupTest' }
+}
+
+def sharedArenaPolicyCases = [
+    'shared-strategy': ['shared', 'false', 'false'],
+    'diagnostic-global': ['global', 'false', 'true'],
+    'diagnostic-skip': ['shared', 'true', 'true'],
+    'reject-global': ['global', 'false', 'false'],
+    'reject-skip': ['shared', 'true', 'false'],
+    // The strategy a GraalVM native image runs with: shared-arena close is a no-op there, so the
+    // confined owners must still close their own arenas in this fork (#1408).
+    'auto-strategy': ['auto', 'false', 'false']
+]
+def sharedArenaPolicyTests = sharedArenaPolicyCases.collect { mode, settings ->
+    def suffix = mode.split('-').collect { it.capitalize() }.join('')
+    tasks.register("sharedArena${suffix}Test", Test) {
+        group = 'verification'
+        description = "Checks ${mode} arena launcher policy before class initialization."
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        useJUnitPlatform()
+        filter {
+            includeTestsMatching 'io.sirix.io.SharedArenaStartupPolicyTest'
+            if (mode == 'diagnostic-skip') {
+                includeTestsMatching 'io.sirix.io.memorymapped.ArenaGenerationLifetimeTest'
+            }
+            if (mode in ['shared-strategy', 'auto-strategy', 'diagnostic-global', 'diagnostic-skip']) {
+                includeTestsMatching 'io.sirix.page.pax.ConfinedWriterArenaStrategyTest'
+            }
+        }
+    }
+}
+
+def lz4OwnershipTests = ['safe', 'fast'].collect { mode ->
+    tasks.register("lz4Ownership${mode.capitalize()}Test", Test) {
+        group = 'verification'
+        description = "Checks LZ4 ${mode} ownership with a bounded process allocator."
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        useJUnitPlatform()
+        filter { includeTestsMatching 'io.sirix.cache.Lz4OwnershipFailureTest' }
+    }
+}
+
+tasks.register('confinedWriterArenaLeakCheck', JavaExec) {
+    group = 'verification'
+    description = 'Checks repeated serializer-local arena release under the native-image arena policy.'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.sirix.page.pax.ConfinedWriterArenaLeakHarness'
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
+    minHeapSize = '128m'
+    maxHeapSize = '256m'
+    jvmArgs '--enable-native-access=ALL-UNNAMED', '--add-modules=jdk.incubator.vector'
+    systemProperty 'sirix.arena.strategy', 'auto'
+    systemProperty 'sirix.mmstorage.skipArenaClose', 'false'
+    systemProperty 'sirix.diagnostics.allowUnsafeLifetime', 'false'
+}
+
+// Copy the complete fork options after all test conventions are configured, before Gradle
+// finalizes task inputs. This also preserves immutable JVM properties such as java.io.tmpdir.
+gradle.projectsEvaluated {
+    def standardTest = tasks.named('test', Test).get()
+    ([durabilityTest, validTimeDisabledLookupCacheTest, dictionaryReadViewAllocationTest, zeroAllocationBudgetTest, topTierAllocationBudgetTest, hotLeafNarrowVectorAllocationTest, hotNarrowVectorEquivalenceTest, descendantCountAllocationTest, storageEpochStoreIdentityTest, configurationStartupTest, allocatorColdStartupTest, cleanerStartupTest] + sharedArenaPolicyTests + lz4OwnershipTests).each { testTask ->
+        testTask.configure { isolatedTest ->
+            standardTest.copyTo(isolatedTest)
+            // copyTo flattens argument providers (including JaCoCo) into jvmArgs. Keep only
+            // explicit arguments here: this fork already has its own task-specific agent provider.
+            isolatedTest.jvmArgs = standardTest.jvmArgs
+        }
+    }
+    configurationStartupTest.configure {
+        systemProperty 'sirix.allocator.maxSize', '128M'
+        maxHeapSize = '256m'
+        minHeapSize = '128m'
+        systemProperty 'sirix.cache.page.max.entries', '7'
+        systemProperty 'sirix.cache.page', '6000'
+    }
+    allocatorColdStartupTest.configure {
+        maxHeapSize = '256m'
+        minHeapSize = '128m'
+        systemProperty 'sirix.allocator.maxSize', '128M'
+        systemProperty 'sirix.cache.page.max.entries', '7'
+    }
+    cleanerStartupTest.configure {
+        maxHeapSize = '256m'
+        minHeapSize = '128m'
+    }
+    sharedArenaPolicyTests.eachWithIndex { policyTask, index ->
+        def mode = sharedArenaPolicyCases.keySet().toList()[index]
+        def settings = sharedArenaPolicyCases[mode]
+        policyTask.configure {
+            maxHeapSize = '256m'
+            minHeapSize = '128m'
+            systemProperty 'sirix.test.arenaPolicy', mode
+            systemProperty 'sirix.arena.strategy', settings[0]
+            systemProperty 'sirix.mmstorage.skipArenaClose', settings[1]
+            systemProperty 'sirix.diagnostics.allowUnsafeLifetime', settings[2]
+        }
+    }
+    lz4OwnershipTests.eachWithIndex { ownershipTask, index ->
+        ownershipTask.configure {
+            systemProperty 'sirix.test.lz4Mode', index == 0 ? 'safe' : 'fast'
+            systemProperty 'sirix.lz4.fast.decompress', index == 1
+            maxParallelForks = 1
+        }
+    }
+    validTimeDisabledLookupCacheTest.configure {
+        systemProperty 'sirix.hotLookupCache.maxEntries', '0'
+    }
+    dictionaryReadViewAllocationTest.configure {
+        // Finish warmup compilations before measuring allocations, including on slower CI runners.
+        jvmArgs '-Xbatch', '-XX:+UseCompressedOops', '-XX:+UseCompressedClassPointers',
+                '-XX:-UseCompactObjectHeaders', '-XX:ObjectAlignmentInBytes=8'
+    }
+    zeroAllocationBudgetTest.configure {
+        // CONV-306 clause 1: no top compilation tier, so no compile request resolves string
+        // constants on the measuring thread and nothing escape analysis removes is counted out.
+        jvmArgs '-XX:TieredStopAtLevel=1', '-XX:+UseCompressedOops', '-XX:+UseCompressedClassPointers',
+                '-XX:-UseCompactObjectHeaders', '-XX:ObjectAlignmentInBytes=8'
+    }
+    topTierAllocationBudgetTest.configure {
+        // CONV-306 clause 1, drained: a top tier that compiles in the requesting call, so the
+        // warm-up makes and completes every top-tier compile request of the measured path.
+        jvmArgs '-Xbatch', '-XX:+UseCompressedOops', '-XX:+UseCompressedClassPointers',
+                '-XX:-UseCompactObjectHeaders', '-XX:ObjectAlignmentInBytes=8'
+    }
+    hotLeafNarrowVectorAllocationTest.configure {
+        // C2 must exercise its software-vector fallback even on wider-vector/GraalVM workstations.
+        // Temurin requires the experimental unlock before even disabling JVMCI. The exact graph
+        // budgets of this fork read object sizes, so its layout is pinned as the other forks' is.
+        jvmArgs '-Xbatch', '-XX:+UnlockExperimentalVMOptions', '-XX:-UseJVMCICompiler', '-XX:MaxVectorSize=16',
+                '-XX:+UseCompressedOops', '-XX:+UseCompressedClassPointers',
+                '-XX:-UseCompactObjectHeaders', '-XX:ObjectAlignmentInBytes=8'
+    }
+    hotNarrowVectorEquivalenceTest.configure {
+        jvmArgs '-XX:MaxVectorSize=16'
+    }
+    storageEpochStoreIdentityTest.configure {
+        systemProperty 'sirix.codecBakeoff.probeInterval', '1'
+    }
+    descendantCountAllocationTest.configure {
+        jvmArgs '-Xbatch', '-XX:+UnlockExperimentalVMOptions', '-XX:-UseJVMCICompiler', '-XX:-DoEscapeAnalysis'
+    }
+}
+
+// The standard test excludes these suites, so its execution data alone omits their coverage.
+tasks.named('jacocoTestReport') {
+    executionData validTimeDisabledLookupCacheTest.get(), dictionaryReadViewAllocationTest.get(),
+            zeroAllocationBudgetTest.get(), topTierAllocationBudgetTest.get(), hotLeafNarrowVectorAllocationTest.get(),
+            hotNarrowVectorEquivalenceTest.get(), descendantCountAllocationTest.get(), storageEpochStoreIdentityTest.get(), configurationStartupTest.get(),
+            allocatorColdStartupTest.get(), cleanerStartupTest.get()
+    executionData sharedArenaPolicyTests.collect { it.get() }
+    executionData lz4OwnershipTests.collect { it.get() }
+}
+
+// Merge probes, rather than XML counters: each CI lane covers different branches in shared
+// methods. This report consumes restored bytecode and has no test/compile dependencies.
+tasks.register('jacocoMergedReport', JacocoReport) {
+    group = 'verification'
+    description = 'Merge the Linux core coverage artifacts without rerunning tests'
+    executionData fileTree(rootProject.layout.buildDirectory.dir('sonar-coverage')) {
+        include 'coverage-core-*/jacoco/*.exec'
+    }
+    // Deliberately snapshot the paths to avoid sourceSets' implicit compile-task dependencies.
+    classDirectories.from(files(sourceSets.main.output.classesDirs.files).asFileTree.matching {
+        exclude '**/generated/**'
+    })
+    sourceDirectories.from(sourceSets.main.allSource.srcDirs)
+    reports {
+        xml.required = true
+        xml.outputLocation = layout.buildDirectory.file('reports/jacoco/test/jacocoTestReport.xml')
+        html.required = false
+    }
+    doFirst {
+        for (final String lane : ['hot-property', 'remaining-index', 'non-index']) {
+            for (final String suite : ['test', 'validTimeDisabledLookupCacheTest',
+                                       'dictionaryReadViewAllocationTest', 'zeroAllocationBudgetTest',
+                                       'topTierAllocationBudgetTest', 'storageEpochStoreIdentityTest']) {
+                final File data = rootProject.layout.buildDirectory
+                        .file("sonar-coverage/coverage-core-${lane}/jacoco/${suite}.exec").get().asFile
+                if (!data.isFile() || data.length() == 0) {
+                    throw new GradleException("Missing core coverage data: ${data}")
+                }
+            }
+        }
+    }
+}
+
+tasks.named('test', Test).configure {
+    dependsOn configurationStartupTest, allocatorColdStartupTest, cleanerStartupTest
+    dependsOn sharedArenaPolicyTests
+    dependsOn lz4OwnershipTests
+    exclude 'io/sirix/utils/CleanerStartupTest*.class'
+    exclude 'io/sirix/access/AllocatorColdStartupTest*.class'
+    exclude 'io/sirix/io/SharedArenaStartupPolicyTest*.class'
+    exclude 'io/sirix/page/pax/ConfinedWriterArenaStrategyTest*.class'
+    exclude 'io/sirix/cache/Lz4OwnershipFailureTest*.class'
+    exclude 'io/sirix/access/ConfigurationStartupTest*.class'
+    exclude 'io/sirix/index/interval/ValidTimeDisabledLookupCacheTest*.class'
+    exclude 'io/sirix/index/projection/GlobalValueDictionaryReadViewMissPathTest*.class'
+    exclude 'io/sirix/budget/InlineSlotCopyAllocationBudgetTest*.class'
+    exclude 'io/sirix/page/HOTLeafCodecAllocationTest*.class'
+    exclude 'io/sirix/page/HOTLeafRefusalAllocationTest*.class'
+    exclude 'io/sirix/index/hot/page/HOTLeafLookupAllocationTest*.class'
+    exclude 'io/sirix/index/hot/page/HOTNodeLookupAllocationTest*.class'
+    exclude 'io/sirix/index/hot/NarrowSubsetSearchAllocationTest*.class'
+    exclude 'io/sirix/index/hot/HOTSubInsertAllocationTest*.class'
+    exclude 'io/sirix/io/bytepipe/JavaLz4BlockDecoderAllocationTest*.class'
+    exclude 'io/sirix/budget/LifecycleLockAllocationBudgetTest*.class'
+    exclude 'io/sirix/index/hot/HOTCommitAllocationBudgetTest*.class'
+    exclude 'io/sirix/budget/HotWriterLeafRetentionAllocationBudgetTest*.class'
+    exclude 'io/sirix/budget/HOTBoundSeekAllocationBudgetTest*.class'
+    exclude 'io/sirix/index/name/NameIndexRecheckAllocationBudgetTest*.class'
+    exclude 'io/sirix/budget/CommitTimestampProbeAllocationBudgetTest*.class'
+    exclude 'io/sirix/budget/OwnHashAllocationBudgetTest*.class'
+    exclude 'io/sirix/access/trx/node/xml/XmlHashFoldAllocationBudgetTest*.class'
+    exclude 'io/sirix/page/PageEnvelopeAllocationTest*.class'
+    exclude 'io/sirix/cache/FrameReuseAllocationBudgetTest*.class'
+    exclude 'io/sirix/cache/CompactImageAllocationBudgetTest*.class'
+    exclude 'io/sirix/cache/PressureReliefAllocationBudgetTest*.class'
+    exclude 'io/sirix/page/pax/RegionTableInstallAllocationTest*.class'
+    exclude 'io/sirix/budget/DescendantCountAllocationBudgetTest*.class'
+    exclude 'io/sirix/budget/ZeroAllocationBudgetTest*.class'
+    exclude 'io/sirix/budget/DiffReadWorkObservationAllocationTest*.class'
+    exclude 'io/sirix/service/json/serialize/DiffReadWireAllocationBudgetTest*.class'
+    exclude 'io/sirix/service/json/serialize/NodeRevisionAllocationBudgetTest*.class'
+    exclude 'io/sirix/budget/ValidTimeTimestampAllocationBudgetTest*.class'
+    exclude 'io/sirix/service/validtime/ValidTimeSplitAllocationBudgetTest*.class'
+    exclude 'io/sirix/cache/ScratchLeaseTest*.class'
+    exclude 'io/sirix/diff/JsonDiffSidecarIdentityAllocationBudgetTest*.class'
+    exclude 'io/sirix/access/trx/page/StorageEpochStoreIdentityTest*.class'
+    exclude 'io/sirix/access/trx/page/StorageEpochDifferentialTest*.class'
+    exclude 'io/sirix/access/trx/page/StorageEpochFsstInlineDecisionTest*.class'
+    dependsOn validTimeDisabledLookupCacheTest
+    dependsOn dictionaryReadViewAllocationTest
+    dependsOn zeroAllocationBudgetTest
+    dependsOn topTierAllocationBudgetTest
+    dependsOn hotLeafNarrowVectorAllocationTest
+    dependsOn hotNarrowVectorEquivalenceTest
+    dependsOn descendantCountAllocationTest
+    dependsOn storageEpochStoreIdentityTest
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Native library build — libsirix_lz77.so
+// ═══════════════════════════════════════════════════════════════════════════
+//
+// Builds the native LZ77 decoder shim used by SirixLZ77NativeDecoder.
+// Output is placed under src/main/resources so it's embedded in the JAR
+// and extracted at first use.
+//
+// The native library is an optimization, never a requirement: SirixLZ77NativeDecoder falls back
+// to the pure-Java decoder when libsirix_lz77.so is absent or fails to load. The fallback is not
+// cheap — measured on a 29 KB string region, 3,145 MB/s in Java against 5,637 MB/s native, and
+// region decompression is the single largest term in a cold column scan.
+//
+// Built by DEFAULT (opt out with -Psirix.nativeLz77.skip); a build without gcc simply skips it.
+//
+// Enabling it by default first exposed an intermittent JVM SIGSEGV across :sirix-core:test, and the
+// cause was a tail-slack contract that nothing enforced: sirix_lz77.c documents that its decode
+// loop needs 64 bytes of slack past the destination and 16 past the source frame — its hot loop
+// opens with `(void)in_end` and has no input bounds checks at all — while the Java caller checked
+// for 16 bytes of destination slack and nothing on the source. Under Linker.Option.critical(true)
+// the call receives a pointer straight into the Java heap, so a read or store past those bounds is
+// not a wrong answer but a corrupted process. Both sides now enforce the contract
+// (SirixLZ77Codec.NATIVE_*_TAIL_SLACK, and the entry point in sirix_lz77.c refuses a destination
+// without slack), and buffers are sized so the fast path stays eligible.
+//
+// Run manually any time: ./gradlew :sirix-core:buildNativeLz77
+if (!project.hasProperty('sirix.nativeLz77.skip')) {
+    // processResources rebuilds the .so if the .c source changed.
+    processResources.dependsOn 'buildNativeLz77'
+    // sourcesJar also packages src/main/resources (where the .so lands), so it consumes the
+    // same task output — declare the dependency too, or Gradle 9.x task-validation fails the build.
+    tasks.matching { it.name == 'sourcesJar' }.configureEach { dependsOn 'buildNativeLz77' }
+}
+
+// sourcesJar (and any other Jar) reads src/main/resources where buildNativeLz77 emits the .so, so
+// Gradle's task-output-overlap validation requires declared ordering. mustRunAfter is sufficient
+// (the native compile stays best-effort via its onlyIf gcc check) and unblocks publishing.
+tasks.matching { it.name == 'sourcesJar' }.configureEach { mustRunAfter 'buildNativeLz77' }
+
+// Detect gcc availability at configuration time. The Docker deploy image has no
+// gcc; runtime degrades gracefully to the pure-Java LZ77 decoder when the .so is
+// absent, so the native compile is best-effort.
+def gccAvailable = providers.exec {
+    commandLine 'sh', '-c', 'command -v gcc'
+    ignoreExitValue = true
+}.result.get().exitValue == 0
+
+task buildNativeLz77(type: Exec) {
+    description = 'Compile libsirix_lz77.so (native LZ77 decoder)'
+    group = 'build'
+
+    def srcFile = file('src/main/native/sirix_lz77.c')
+    def destDir = file('src/main/resources/native/linux-x86_64')
+    def destFile = file("${destDir}/libsirix_lz77.so")
+
+    inputs.file srcFile
+    outputs.file destFile
+
+    onlyIf {
+        if (!gccAvailable) {
+            logger.lifecycle("buildNativeLz77 skipped: gcc not on PATH (runtime falls back to pure-Java LZ77).")
+            return false
+        }
+        return true
+    }
+
+    doFirst {
+        destDir.mkdirs()
+    }
+
+    // PORTABLE flags on purpose. The library is embedded in the JAR and may run on any x86-64
+    // host, so it must not contain instructions the build machine happened to support:
+    // -march=native would make a jar built on an AVX-512 box crash on an older CPU, and the
+    // fallback cannot catch a SIGILL. Nothing is lost by dropping it — measured decode throughput
+    // is 5,637 MB/s at plain -O3 against 5,708 MB/s with -march=native -mavx2 -flto, i.e. within
+    // noise, because this decoder is memory-bound rather than ALU-bound.
+    commandLine 'gcc',
+            '-O3',
+            '-falign-functions=64', '-falign-loops=64',
+            '-fvisibility=hidden',
+            '-fPIC', '-shared',
+            '-o', destFile.absolutePath,
+            srcFile.absolutePath
+    ignoreExitValue = true
+}
+
+// Ad-hoc: print the test runtime classpath for standalone bench/crash mains.
+tasks.register('printTestClasspath') {
+    doLast { println sourceSets.test.runtimeClasspath.asPath }
+}

@@ -1,0 +1,106 @@
+/**
+ * Copyright (c) 2018, Sirix
+ * <p>
+ * All rights reserved.
+ * <p>
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ * * Redistributions of source code must retain the above copyright
+ * notice, this list of conditions and the following disclaimer.
+ * * Redistributions in binary form must reproduce the above copyright
+ * notice, this list of conditions and the following disclaimer in the
+ * documentation and/or other materials provided with the distribution.
+ * * Neither the name of the <organization> nor the
+ * names of its contributors may be used to endorse or promote products
+ * derived from this software without specific prior written permission.
+ * <p>
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL <COPYRIGHT HOLDER> BE LIABLE FOR ANY
+ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package io.sirix.query.function.xml.diff;
+
+import io.brackit.query.QueryContext;
+import io.brackit.query.QueryException;
+import io.brackit.query.atomic.QNm;
+import io.brackit.query.atomic.Str;
+import io.brackit.query.function.AbstractFunction;
+import io.brackit.query.jdm.Sequence;
+import io.brackit.query.jdm.Signature;
+import io.brackit.query.module.StaticContext;
+import io.brackit.query.util.annotation.FunctionAnnotation;
+import io.sirix.api.xml.XmlResourceSession;
+import io.sirix.query.function.FunUtil;
+import io.sirix.query.function.xml.XMLFun;
+import io.sirix.query.node.XmlDBCollection;
+import io.sirix.query.node.XmlDBStore;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * <p>
+ * Function for diffing two revisions of an XML resource in a collection/database. The answer is an
+ * XQuery update script that, run against the first revision, yields the second (QRY-901), or the
+ * empty sequence when the revisions do not differ.
+ * </p>
+ * <p>
+ * Registered signatures are defined in {@link XMLFun}.
+ * </p>
+ *
+ * @author Johannes Lichtenberger
+ */
+@FunctionAnnotation(description = "Diffing of two versions of a resource.", parameters = {"$coll, $res, $rev1, $rev2"})
+public final class Diff extends AbstractFunction {
+
+  /**
+   * Diff function name.
+   */
+  public final static QNm DIFF = new QNm(XMLFun.XML_NSURI, XMLFun.XML_PREFIX, "diff");
+
+  /**
+   * Constructor.
+   *
+   * @param name the name of the function
+   * @param signature the signature of the function
+   */
+  public Diff(final QNm name, final Signature signature) {
+    super(name, signature, true);
+  }
+
+  @Override
+  public @Nullable Sequence execute(final StaticContext sctx, final QueryContext ctx, final Sequence[] args) {
+    if (args.length != 4) {
+      throw new QueryException(new QNm("No valid arguments specified!"));
+    }
+
+    final String databaseName = ((Str) args[0]).stringValue();
+    final XmlDBStore store = (XmlDBStore) ctx.getNodeStore();
+    final XmlDBCollection collection = store.lookup(databaseName);
+
+    if (collection == null) {
+      throw new QueryException(new QNm("No valid arguments specified!"));
+    }
+
+    final String resourceName = ((Str) args[1]).stringValue();
+    final int revision1 = FunUtil.getInt(args, 2, "revision1", -1, null, false);
+    final int revision2 = FunUtil.getInt(args, 3, "revision2", -1, null, false);
+    // The database owns the session and hands the same one to every reader of the resource: the
+    // collection's cached documents, other queries, a writer. It is borrowed here, never closed.
+    final XmlResourceSession session = collection.getDatabase().beginResourceSession(resourceName);
+    if (store.implicitRevisions().revision(session) == 0) {
+      // QRY-801: the resource holds no document at the revision this query reads.
+      throw new QueryException(new QNm("Resource not found: " + resourceName));
+    }
+
+    final String script = XmlDiffScript.write(session, databaseName, resourceName, revision1, revision2);
+    return script == null
+        ? null
+        : new Str(script);
+  }
+}

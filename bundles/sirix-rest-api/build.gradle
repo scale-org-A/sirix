@@ -1,0 +1,295 @@
+import org.apache.tools.ant.filters.ReplaceTokens
+
+buildscript {
+    repositories {
+        mavenCentral()
+    }
+
+    dependencies {
+        classpath "com.avast.gradle:gradle-docker-compose-plugin:0.17.21"
+    }
+}
+
+test {
+    systemProperty 'sirix.replay.workDiag', System.getProperty('sirix.replay.workDiag', 'true')
+  useJUnitPlatform()
+}
+
+apply plugin: 'kotlin'
+apply plugin: 'com.gradleup.shadow'
+apply plugin: 'docker-compose'
+apply plugin: 'org.graalvm.buildtools.native'
+
+dependencies {
+    implementation project(':sirix-core')
+    implementation project(':sirix-query')
+    testImplementation project(path: ':sirix-core', configuration: 'testArtifacts')
+
+    implementation implLibraries.kotlinStdlib
+    implementation implLibraries.kotlinxCoroutinesCore
+    implementation implLibraries.vertxCore
+    implementation implLibraries.vertxWeb
+    implementation implLibraries.vertxLangKotlin
+    implementation implLibraries.vertxLangKotlinCoroutines
+    implementation implLibraries.vertxAuthOauth2
+    implementation implLibraries.vertxWebClient
+    implementation implLibraries.vertxConfig
+    implementation implLibraries.vertxLauncher
+    // Vert.x 5.1 no longer exposes the codegen annotations transitively; needed at
+    // compile time so Kotlin can resolve @Nullable on annotated Vert.x return types.
+    compileOnly implLibraries.vertxCodegenApi
+    implementation implLibraries.kotlinStdlibJdk8
+    implementation implLibraries.micrometerCore
+    implementation implLibraries.micrometerRegistryPrometheus
+    testImplementation testLibraries.junit
+    testImplementation testLibraries.junitJupiterApi
+    testImplementation testLibraries.junitJupiterEngine
+    testImplementation testLibraries.junitPlatformLauncher
+    testImplementation testLibraries.vertxJunit5
+    testImplementation testLibraries.jsonassert
+    testImplementation 'org.yaml:snakeyaml:2.7'
+    // OpenApiResponses validates REST responses against openapi.yaml.
+    testImplementation 'com.networknt:json-schema-validator:3.0.9'
+    testImplementation testLibraries.mockitoCore
+    // XmlLimitedReadProperty is a jqwik property.
+    testImplementation testLibraries.jqwik
+    // GetHandlerFormatTest asserts that a 500 is logged with its cause.
+    testImplementation implLibraries.logbackClassic
+    testImplementation implLibraries.logbackCore
+    testImplementation testLibraries.byteBuddy
+    testImplementation testLibraries.byteBuddyAgent
+
+}
+
+
+
+description = 'Non-blocking REST-API for SirixDB.'
+
+// REST-101: openapi.yaml holds a placeholder, so the served info.version is always the build's.
+final def projectVersion = project.version.toString()
+processResources {
+    filteringCharset = 'UTF-8'
+    inputs.property 'projectVersion', projectVersion
+    filesMatching('openapi.yaml') {
+        filter(ReplaceTokens, tokens: [projectVersion: projectVersion])
+    }
+}
+tasks.withType(Test).configureEach {
+    systemProperty 'sirix.projectVersion', projectVersion
+}
+
+kotlin {
+    jvmToolchain(25)
+}
+
+shadowJar {
+    archiveClassifier = 'fat'
+    // Shadow 9 inherits the jar task's manifest by default; an explicit
+    // `inheritFrom jar.manifest` would create a self-referential inheritance
+    // cycle that overflows the stack when the manifest is written.
+    mergeServiceFiles()
+}
+
+jar {
+	manifest {
+		attributes('Main-Verticle': 'io.sirix.rest.SirixVerticle',
+				   'Main-Class': 'io.vertx.launcher.application.VertxApplication')
+	}
+    finalizedBy shadowJar
+}
+
+test {
+    jvmArgs = [
+        "-Duser.home=${buildDir}",
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED'
+    ]
+}
+
+task copyCertificates(type: Copy) {
+    from file("$buildDir/resources/main")
+    include '*.pem'
+    into file("$buildDir/sirix-data")
+}
+copyCertificates.dependsOn(processResources)
+
+dockerCompose.isRequiredBy(test)
+
+test.dependsOn copyCertificates
+test.dependsOn composeUp
+test.finalizedBy composeDownForced
+
+dockerCompose {
+    useComposeFiles = ["${projectDir}/src/test/resources/docker-compose.yml"]
+
+   // removeImages = "com.avast.gradle.dockercompose.RemoveImages.None" // Other accepted values are: "All" and "Local"
+
+    // Compose output belongs in the build directory. The project-relative paths appended container
+    // output to a tracked file and wrote a sibling `logs/` directory, so every run of this module's
+    // tests - which CI now does on each pull request - left the working tree dirty.
+    composeLogToFile = layout.buildDirectory.file('compose/sirix-logs.txt').get().asFile
+    containerLogToDir = layout.buildDirectory.dir('compose/containers-logs').get().asFile
+
+    projectName = 'sirix-test'
+}
+
+// Task to run offline unit tests tagged 'offline' (e.g. the authorization-guard tests for the
+// REST session stores). These need neither Docker nor Keycloak, so unlike the main `test` task
+// they do not depend on composeUp and can run in isolation.
+tasks.register('offlineTest', Test) {
+    systemProperty 'sirix.replay.workDiag', System.getProperty('sirix.replay.workDiag', 'true')
+    description = 'Run offline unit tests that need neither Docker nor Keycloak'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform {
+        includeTags 'offline'
+    }
+    // One fork runs the whole suite. Gradle's 512 MB default is nearly full by its end.
+    maxHeapSize = '2g'
+    jvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED'
+    ]
+}
+
+// Sonar skips the Docker-backed test task, but these tests exercise both the REST
+// permission checks and the query module's mutation guards. Report their probes in both modules.
+final def offlineTests = tasks.named('offlineTest')
+tasks.named('jacocoTestReport') {
+    dependsOn offlineTests
+    executionData offlineTests.get()
+}
+project(':sirix-query').tasks.named('jacocoTestReport') {
+    dependsOn offlineTests
+    executionData offlineTests.get()
+}
+
+// Task to run only native-image smoke tests on JVM (for validation before native compilation)
+// This task does NOT require Docker/Keycloak
+tasks.register('nativeImageSmokeTest', Test) {
+    description = 'Run native-image smoke tests on JVM (no Docker required)'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform {
+        includeTags 'native-image'
+    }
+    jvmArgs = [
+        '--enable-preview',
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED'
+    ]
+    minHeapSize = '2g'
+    maxHeapSize = '4g'
+}
+
+// GraalVM Native Image Configuration
+graalvmNative {
+    registerTestBinary("smokeTest") {
+        usingSourceSet(sourceSets.test)
+        forTestTask(tasks.named("nativeImageSmokeTest"))
+    }
+    binaries {
+        // Smoke test binary (compiled to native image via nativeSmokeTest task)
+        smokeTest {
+            buildArgs.add('--enable-native-access=ALL-UNNAMED')
+            buildArgs.add('--add-modules=jdk.incubator.vector')
+            buildArgs.add('-H:+ForeignAPISupport')
+            buildArgs.add('-H:+UnlockExperimentalVMOptions')
+            // Logging frameworks - build time
+            buildArgs.add('--initialize-at-build-time=org.slf4j')
+            buildArgs.add('--initialize-at-build-time=ch.qos.logback')
+            buildArgs.add('--initialize-at-build-time=org.xml.sax.helpers')
+            buildArgs.add('--initialize-at-build-time=com.fasterxml.jackson')
+            // Netty - all run time
+            buildArgs.add('--initialize-at-run-time=io.netty')
+            // Sirix FFI components - run time
+            buildArgs.add('--initialize-at-run-time=io.sirix.io.bytepipe.FFILz4Compressor')
+            // Vert.x components - run time
+            buildArgs.add('--initialize-at-run-time=io.vertx.core.impl.resolver')
+            buildArgs.add('--initialize-at-run-time=io.vertx.core.dns')
+            // Use G1 GC
+            buildArgs.add('--gc=G1')
+            // Quick build for faster test compilation
+            quickBuild = true
+            // Allocate memory to the native-image compiler
+            jvmArgs.add('-XX:MaxRAMPercentage=80')
+        }
+        main {
+            imageName = 'sirix-rest-api'
+            mainClass = 'io.vertx.launcher.application.VertxApplication'
+            // Build executable, not shared library
+            sharedLibrary = false
+            buildArgs.add('--enable-native-access=ALL-UNNAMED')
+            buildArgs.add('--add-modules=jdk.incubator.vector')
+            buildArgs.add('-H:+ForeignAPISupport')
+            buildArgs.add('-H:+UnlockExperimentalVMOptions')
+            buildArgs.add('--no-fallback')
+            // Exclude problematic GraalVM library-support substitutions
+            buildArgs.add('--exclude-config')
+            buildArgs.add('library-support.jar')
+            buildArgs.add('META-INF/native-image/.*')
+            // Enable HTTP/HTTPS URL protocols (needed for Keycloak OAuth2 discovery)
+            buildArgs.add('--enable-url-protocols=http,https')
+            // Include config files from classpath
+            buildArgs.add('-H:IncludeResources=.*\\.properties$')
+            buildArgs.add('-H:IncludeResources=.*\\.xml$')
+            buildArgs.add('-H:IncludeResources=.*\\.json$')
+            buildArgs.add('-H:IncludeResources=.*\\.pem$')
+            // Logging frameworks - build time
+            buildArgs.add('--initialize-at-build-time=org.slf4j')
+            buildArgs.add('--initialize-at-build-time=ch.qos.logback')
+            buildArgs.add('--initialize-at-build-time=org.xml.sax.helpers')
+            buildArgs.add('--initialize-at-build-time=com.fasterxml.jackson')
+            // Netty - all run time to avoid InetAddress in image heap issues
+            buildArgs.add('--initialize-at-run-time=io.netty')
+            // Sirix FFI components
+            buildArgs.add('--initialize-at-run-time=io.sirix.io.bytepipe.FFILz4Compressor')
+            // Vert.x DNS resolver (contains InetAddress references)
+            buildArgs.add('--initialize-at-run-time=io.vertx.core.impl.resolver')
+            buildArgs.add('--initialize-at-run-time=io.vertx.core.dns')
+            // Use G1 GC for better latency and throughput at runtime
+            buildArgs.add('--gc=G1')
+            // Set max heap for the native image runtime
+            buildArgs.add('-R:MaxHeapSize=4g')
+
+            // Profile-Guided Optimization (PGO) support
+            // Step 1: Build instrumented binary: ./gradlew :sirix-rest-api:nativeCompile -Ppgo-instrument
+            // Step 2: Run the release's training workload: tests/release/train-profile.sh (docs/NATIVE_IMAGE.md)
+            // Step 3: Build optimized binary: ./gradlew :sirix-rest-api:nativeCompile -Ppgo=<its output>
+            if (project.hasProperty('pgo-instrument')) {
+                buildArgs.add('--pgo-instrument')
+            }
+            if (project.hasProperty('pgo')) {
+                buildArgs.add("--pgo=${project.findProperty('pgo')}")
+                // Compile every unit at the regular tier instead of leaving the profile's cold
+                // tail to the economy configuration; see the sirix-query PGO block for the numbers.
+                buildArgs.add('-H:CAIRegularCompilationCoverage=1.0')
+            }
+
+            // Enable verbose output for debugging
+            verbose = true
+            // Quick build uses less memory and is faster (disable for production)
+            quickBuild = project.hasProperty('quick-build') ? true : false
+            // Allocate memory to the native-image compiler; -Pnative.builderXmx=10g caps the
+            // builder heap when other builds share the box. 10g is what the release passes: the
+            // instrumented image of this module needs more than 8g (docs/NATIVE_IMAGE.md,
+            // "Release binaries").
+            jvmArgs.add("-Xmx${project.findProperty('native.builderXmx') ?: '16g'}".toString())
+        }
+    }
+    toolchainDetection = false
+}
+
+// Upload-leak witnesses must not count Docker or other JVMs' shared temporary files.
+// Give every REST test runner its own task directory, including offline tests.
+tasks.withType(Test).configureEach {
+    systemProperty 'java.io.tmpdir', temporaryDir.absolutePath
+}

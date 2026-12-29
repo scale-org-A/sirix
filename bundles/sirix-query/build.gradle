@@ -1,0 +1,1108 @@
+plugins {
+    id "application"
+}
+
+apply plugin: 'org.graalvm.buildtools.native'
+
+dependencies {
+    implementation project(':sirix-core')
+    implementation implLibraries.vertxAuthOauth2
+    implementation implLibraries.fastUtil
+    implementation implLibraries.jline
+
+    testImplementation project(path: ':sirix-core', configuration: 'testArtifacts')
+    testImplementation testLibraries.brackit
+    testImplementation implLibraries.xmlunit
+    // QRY-201's RegionPredicatedAggregateProperty is a jqwik property.
+    testImplementation testLibraries.jqwik
+}
+
+apply plugin: 'kotlin'
+apply plugin: 'application'
+
+ext {
+    javaMainClass = "io.sirix.query.Main"
+}
+
+application {
+    mainClass = javaMainClass
+    // These flags are baked into the generated start scripts (installDist / distZip), so the
+    // standalone sirix-shell launcher works without the caller having to pass JVM args.
+    applicationDefaultJvmArgs = [
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED'
+    ]
+}
+
+run{
+    standardInput = System.in
+    jvmArgs = [
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED'
+    ]
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.compilerArgs += [
+        "--enable-preview",
+        "--add-modules=jdk.incubator.vector"
+    ]
+}
+
+description = 'Sirix/Brackit binding.'
+
+def hftBuildIdentityRelativePath = 'META-INF/sirix-hft-build.properties'
+// Own output directory rather than compileJava's: every project that depends on :sirix-query reads
+// that class directory as an input, so a second task writing into it is an undeclared producer and
+// Gradle fails the consumer's validation. Registering the directory on the main source set keeps the
+// attestation on the runtime classpath (and inside the jar) while giving consumers the task
+// dependency automatically.
+def hftBuildIdentityDir = layout.buildDirectory.dir('hft-identity/main')
+def hftBuildIdentityFile = hftBuildIdentityDir.map { it.file(hftBuildIdentityRelativePath) }
+def hftTestBuildIdentityFile = tasks.named('compileTestJava', JavaCompile).flatMap {
+    it.destinationDirectory.file(hftBuildIdentityRelativePath)
+}
+
+def hftGitOutput = { List<String> arguments ->
+    def process = new ProcessBuilder(['git'] + arguments)
+        .directory(rootDir)
+        .redirectErrorStream(true)
+        .start()
+    def output = process.inputStream.getText('UTF-8').trim()
+    if (process.waitFor() != 0) {
+        throw new GradleException("git ${arguments.join(' ')} failed: ${output}")
+    }
+    output
+}
+def hftUpdateFile = { java.security.MessageDigest digest, File file ->
+    file.withInputStream { source ->
+        byte[] buffer = new byte[64 * 1024]
+        int read
+        while ((read = source.read(buffer)) >= 0) {
+            if (read > 0) {
+                digest.update(buffer, 0, read)
+            }
+        }
+    }
+}
+def hftUpdateLong = { java.security.MessageDigest digest, long value ->
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        digest.update((byte) (value >>> shift))
+    }
+}
+def hftEntryDigest = { File entry ->
+    def digest = java.security.MessageDigest.getInstance('SHA-256')
+    if (entry.isFile()) {
+        digest.update((byte) 70)
+        digest.update((byte) 0)
+        hftUpdateFile(digest, entry)
+        return digest.digest()
+    }
+    if (!entry.isDirectory()) {
+        throw new GradleException("runtime classpath entry is unreadable: ${entry}")
+    }
+    digest.update((byte) 68)
+    digest.update((byte) 0)
+    def rootPath = entry.toPath()
+    def files
+    java.nio.file.Files.walk(rootPath).withCloseable { stream ->
+        files = stream.filter { java.nio.file.Files.isRegularFile(it) }
+            .filter { rootPath.relativize(it).toString().replace(File.separatorChar, '/' as char)
+                != hftBuildIdentityRelativePath }
+            .sorted(java.util.Comparator.comparing {
+                rootPath.relativize(it).toString().replace(File.separatorChar, '/' as char)
+            })
+            .toList()
+    }
+    for (def file : files) {
+        byte[] name = rootPath.relativize(file).toString().replace(File.separatorChar, '/' as char)
+            .getBytes('UTF-8')
+        hftUpdateLong(digest, name.length)
+        digest.update(name)
+        hftUpdateLong(digest, java.nio.file.Files.size(file))
+        hftUpdateFile(digest, file.toFile())
+    }
+    digest.digest()
+}
+def hftRuntimeClasspathSha256 = { String classpath ->
+    def aggregate = java.security.MessageDigest.getInstance('SHA-256')
+    aggregate.update('SIRIX-HFT-CLASSPATH-V1\0'.getBytes('UTF-8'))
+    classpath.split(java.util.regex.Pattern.quote(File.pathSeparator), -1).each { rawEntry ->
+        if (rawEntry.isBlank()) {
+            throw new GradleException('runtime classpath contains an empty entry')
+        }
+        aggregate.update(hftEntryDigest(new File(rawEntry).canonicalFile))
+    }
+    java.util.HexFormat.of().formatHex(aggregate.digest())
+}
+def hftEnsureOutputDirectories = { sourceSet ->
+    sourceSet.output.files.each { output ->
+        if (!output.isDirectory() && !output.mkdirs()) {
+            throw new GradleException("cannot materialize runtime output directory: ${output}")
+        }
+    }
+}
+def hftWriteBuildIdentity = { outputProvider, String runtimeClasspath ->
+    def outputFile = outputProvider.get().asFile
+    if (!outputFile.parentFile.isDirectory() && !outputFile.parentFile.mkdirs()) {
+        throw new GradleException("cannot materialize HFT identity directory: ${outputFile.parentFile}")
+    }
+    def gitSha = hftGitOutput(['rev-parse', 'HEAD'])
+    def clean = hftGitOutput(['status', '--porcelain', '--untracked-files=normal']).isEmpty()
+    def artifactSha256 = hftRuntimeClasspathSha256(runtimeClasspath)
+    outputFile.setText("gitSha=${gitSha}\nclean=${clean}\nartifactSha256=${artifactSha256}\n", 'UTF-8')
+}
+
+tasks.register('generateHftBuildIdentity') {
+    dependsOn(tasks.named('compileJava'), tasks.named('compileKotlin'), tasks.named('processResources'))
+    // Hashing the runtime classpath reads every entry on it, so every entry has to exist first.
+    // Compile avoidance means compileJava consumes a project dependency's classes DIRECTORY, never
+    // its jar, so the compile tasks above do not build :sirix-core:jar -- yet the runtime classpath
+    // resolves exactly that jar. Depend on the resolvable configuration rather than on
+    // sourceSets.main.runtimeClasspath: the source set's classpath now carries this task's own
+    // output directory, and depending on that would be a cycle.
+    dependsOn(configurations.runtimeClasspath)
+    outputs.dir(hftBuildIdentityDir)
+    outputs.upToDateWhen { false }
+    doLast {
+        hftEnsureOutputDirectories(sourceSets.main)
+        hftWriteBuildIdentity(hftBuildIdentityFile, sourceSets.main.runtimeClasspath.asPath)
+    }
+}
+
+sourceSets.main.output.dir(hftBuildIdentityDir, builtBy: 'generateHftBuildIdentity')
+
+tasks.register('generateHftTestBuildIdentity') {
+    dependsOn(tasks.named('testClasses'))
+    // Same reason as generateHftBuildIdentity: the test runtime classpath carries jars no compile
+    // task is obliged to produce.
+    dependsOn(configurations.testRuntimeClasspath)
+    outputs.file(hftTestBuildIdentityFile)
+    outputs.upToDateWhen { false }
+    doLast {
+        hftEnsureOutputDirectories(sourceSets.main)
+        hftEnsureOutputDirectories(sourceSets.test)
+        hftWriteBuildIdentity(hftTestBuildIdentityFile, sourceSets.test.runtimeClasspath.asPath)
+    }
+}
+
+tasks.named('classes').configure {
+    dependsOn(tasks.named('generateHftBuildIdentity'))
+}
+
+jar {
+    manifest {
+        attributes('Main-Class': 'io.sirix.query.Main')
+    }
+}
+
+// The FFM downcall adapters an optimized main image may initialize at build time
+// (docs/NATIVE_IMAGE.md, "Optional constant FFM adapters for optimized builds"). Defined ONCE: the
+// main image below adds what this returns, and the test task hands Gradle's own evaluation of it to
+// NativeImageDowncallConfigTest, so that guard checks what this build computes rather than the text
+// of this script. Single quotes on purpose: in a double-quoted Groovy string "$DecodeCall" would be
+// an interpolation and the argument would name a class that does not exist.
+ext.nativeDowncallPreinitializeArgs = { boolean optedIn ->
+    optedIn
+        ? ['--initialize-at-build-time=io.sirix.page.SirixLZ77NativeDecoder$DecodeCall,io.sirix.io.filechannel.PosixFadvise$AdviceCall,io.sirix.io.NativePageChecksum$ChecksumCall']
+        : []
+}
+// Off unless asked for: the portable configuration initializes the adapters at run time, because the
+// GraalVM 25.0.x LTS line rejects a build-time downcall handle with a linkToNative error.
+ext.nativeDowncallPreinitializeProperty = 'native.preinitializeDowncalls'
+ext.nativeDowncallPreinitializeRequested =
+    project.providers.gradleProperty(nativeDowncallPreinitializeProperty).getOrElse('false').toBoolean()
+
+test { queryTest ->
+    doFirst {
+        systemProperty 'sirix.qry.testClasspath', sourceSets.test.runtimeClasspath.asPath
+    }
+    systemProperty 'sirix.projection.segmentDiag', System.getProperty('sirix.projection.segmentDiag', 'true')
+    useJUnitPlatform()
+    systemProperty "io.brackit.query.debug", System.getProperty("io.brackit.query.debug")
+    systemProperty "io.brackit.query.debugDir", System.getProperty("io.brackit.query.debugDir")
+    systemProperty "sirix.projDiag", System.getProperty("sirix.projDiag")
+    systemProperty "sirix.probe.segmentDump", System.getProperty("sirix.probe.segmentDump")
+    systemProperty "sirix.probe.segmentDump.out", System.getProperty("sirix.probe.segmentDump.out")
+
+    // The "provide" half of assert-and-provide for the HOT fragment-merge counters, exactly as in
+    // bundles/sirix-core/build.gradle: they sit on the default read path behind a static-final flag,
+    // so a test cannot switch them on for itself. The work-budget tests (io.sirix.query.budget) read
+    // them as "HOT leaves loaded" and ASSERT the gate is on through WorkCounter.requireLive(), because
+    // with it off every counter reads zero and an upper bound on zero always holds. An explicit
+    // -Dsirix.hot.mergeDiag=false still wins, so the gated-off path stays testable.
+    systemProperty 'sirix.hot.mergeDiag', System.getProperty('sirix.hot.mergeDiag', 'true')
+    systemProperty 'sirix.validTime.scanDiag', System.getProperty('sirix.validTime.scanDiag', 'true')
+    systemProperty 'sirix.json.registryDiag', System.getProperty('sirix.json.registryDiag', 'true')
+    systemProperty 'sirix.changelog.workDiag', System.getProperty('sirix.changelog.workDiag', 'true')
+
+    // NativeImageDowncallConfigTest guards the native-image downcall configuration. It is handed what
+    // THIS BUILD evaluates, not the text of this script: the argument the opt-in produces and the one
+    // the default produces, whether the opt-in was requested, and the build-time initialization
+    // arguments the main and smoke-test images really end up with. Those two are read lazily, because
+    // graalvmNative is configured further down and registers the smoke-test binary there.
+    systemProperty 'sirix.test.nativeImage.downcallArgs.optedIn', nativeDowncallPreinitializeArgs(true).join(' ')
+    systemProperty 'sirix.test.nativeImage.downcallArgs.default', nativeDowncallPreinitializeArgs(false).join(' ')
+    systemProperty 'sirix.test.nativeImage.downcallArgs.requested', nativeDowncallPreinitializeRequested.toString()
+    // The name this script really consults: a rename here that the documentation does not follow
+    // would leave the documented -P switch doing nothing, silently.
+    systemProperty 'sirix.test.nativeImage.downcallArgs.property', nativeDowncallPreinitializeProperty
+    def nativeBuildTimeArgsOf = { String binary ->
+        project.provider {
+            graalvmNative.binaries.getByName(binary).buildArgs.get()
+                         .findAll { it.startsWith('--initialize-at-build-time=') }
+                         .join(' ')
+        }
+    }
+    ['main', 'smokeTest'].each { binary ->
+        // Declared, so a change to an image's arguments re-runs the guard instead of leaving it cached.
+        inputs.property("nativeImageBuildTimeArgs.${binary}", nativeBuildTimeArgsOf(binary))
+    }
+    // Populate after the native binaries are configured, even when PIT runs without the test task.
+    gradle.projectsEvaluated {
+        ['main', 'smokeTest'].each { binary ->
+            queryTest.systemProperty "sirix.test.nativeImage.buildTimeArgs.${binary}", nativeBuildTimeArgsOf(binary).get()
+        }
+    }
+    // The guard also reads the shared native-image.properties of every module. They are not on this
+    // task's classpath, so without declaring them an edit to one would leave the task up to date (or
+    // restore it from the build cache) and the guard would not run on exactly the change it exists
+    // for.
+    inputs.files(rootProject.fileTree(dir: 'bundles',
+                                      include: '*/src/main/resources/META-INF/native-image/**/native-image.properties'))
+          .withPropertyName('nativeImageConfiguration')
+          .withPathSensitivity(PathSensitivity.RELATIVE)
+
+    // Async-profiler support
+    def profilerPath = System.getenv("ASYNC_PROFILER")
+    def profileEvent = System.getenv("PROFILE_EVENT") ?: "cpu"
+    def profileOutput = System.getenv("PROFILE_OUTPUT") ?: "/tmp/sirix-query-profile.html"
+    
+    // JFR profiling: set JFR_PROFILE=1 to enable
+    def jfrProfile = System.getenv("JFR_PROFILE")
+    def jfrOutput = System.getenv("JFR_OUTPUT") ?: "/tmp/sirix-query-flight.jfr"
+    
+    def baseArgs = [
+        "-Duser.home=${layout.buildDirectory.get()}",
+        '--enable-preview',
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '-XX:+UnlockDiagnosticVMOptions',
+        '-XX:+DebugNonSafepoints',
+    ]
+    
+    if (profilerPath) {
+        baseArgs.add("-agentpath:${profilerPath}/lib/libasyncProfiler.so=start,event=${profileEvent},file=${profileOutput}")
+        println "Async-profiler enabled: event=${profileEvent}, output=${profileOutput}"
+    }
+    
+    if (jfrProfile) {
+        baseArgs.add("-XX:StartFlightRecording=duration=300s,filename=${jfrOutput},settings=profile")
+        println "JFR profiling enabled: output=${jfrOutput}"
+    }
+    
+    jvmArgs = baseArgs
+}
+
+// CONV-306: an exact-zero allocation budget runs in a clean JVM without a top-tier compiler, so the
+// counter reads allocation as the code writes it. With a top tier the measuring thread allocates
+// too: HotSpot resolves the string constants of a method's class on the thread that requests its
+// C2 or JVMCI compilation, and that request can fall into any measured window.
+def bitemporalLoaderAllocationTest = tasks.register('bitemporalLoaderAllocationTest', Test) {
+    group = 'verification'
+    description = 'Checks loader allocation budgets and their allocating controls in a clean JVM without a top-tier compiler.'
+    onOutput { descriptor, output ->
+        if (descriptor.className == 'io.sirix.query.bench.bitemporal.BitemporalLoaderBudgetTest') {
+            logger.lifecycle(output.message.trim())
+        }
+    }
+    reports.html.outputLocation = layout.buildDirectory.dir('reports/tests/test/bitemporal-loader')
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter { includeTestsMatching 'io.sirix.query.bench.bitemporal.BitemporalLoaderBudgetTest' }
+}
+gradle.projectsEvaluated {
+    def standardTest = tasks.named('test', Test).get()
+    bitemporalLoaderAllocationTest.configure { isolatedTest ->
+        standardTest.copyTo(isolatedTest)
+        isolatedTest.jvmArgs = standardTest.jvmArgs
+        isolatedTest.jvmArgs '-XX:TieredStopAtLevel=1'
+    }
+}
+tasks.named('test', Test).configure {
+    exclude 'io/sirix/query/bench/bitemporal/BitemporalLoaderBudgetTest.class'
+    dependsOn bitemporalLoaderAllocationTest
+}
+
+// CONV-306, the no-top-tier lane: the stored date-time budgets require exactly zero allocated
+// bytes, so they are measured in a clean JVM without a top compilation tier.
+def zeroAllocationBudgetTest = tasks.register('zeroAllocationBudgetTest', Test) {
+    group = 'verification'
+    description = 'Checks exact-zero allocation budgets in a clean JVM without a top-tier compiler.'
+    reports.html.outputLocation = layout.buildDirectory.dir('reports/tests/test/zero-allocation')
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter { includeTestsMatching 'io.sirix.query.budget.StoredDateTimeAllocationBudgetTest' }
+}
+gradle.projectsEvaluated {
+    def standardTest = tasks.named('test', Test).get()
+    zeroAllocationBudgetTest.configure { isolatedTest ->
+        standardTest.copyTo(isolatedTest)
+        isolatedTest.jvmArgs = standardTest.jvmArgs
+        isolatedTest.jvmArgs '-XX:TieredStopAtLevel=1'
+    }
+}
+tasks.named('test', Test).configure {
+    exclude 'io/sirix/query/budget/StoredDateTimeAllocationBudgetTest.class'
+    dependsOn zeroAllocationBudgetTest
+}
+
+// QRY-502: the route's allocation budget counts allocation as the code writes it, in a clean JVM
+// with escape analysis and the Graal JIT off as in CONV-302's allocation legs (the Unlock flag
+// makes -UseJVMCICompiler a no-op on a HotSpot build without JVMCI). Planned until QRY step 3
+// lands (io.sirix.query.scan.QrySteps); until then the suite reports itself skipped.
+def regionPredicatedAggregateAllocationTest = tasks.register('regionPredicatedAggregateAllocationTest', Test) {
+    group = 'verification'
+    description = 'Checks the QRY-502 allocation budget of the column-served predicated aggregate in a clean JVM.'
+    reports.html.outputLocation = layout.buildDirectory.dir('reports/tests/test/region-predicated-aggregate-allocation')
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter { includeTestsMatching 'io.sirix.query.budget.RegionPredicatedAggregateAllocationBudgetTest' }
+}
+gradle.projectsEvaluated {
+    def standardTest = tasks.named('test', Test).get()
+    regionPredicatedAggregateAllocationTest.configure { isolatedTest ->
+        standardTest.copyTo(isolatedTest)
+        isolatedTest.jvmArgs = standardTest.jvmArgs
+        isolatedTest.jvmArgs '-Xbatch', '-XX:+UnlockExperimentalVMOptions', '-XX:-UseJVMCICompiler',
+                '-XX:-DoEscapeAnalysis'
+    }
+}
+tasks.named('test', Test).configure {
+    exclude 'io/sirix/query/budget/RegionPredicatedAggregateAllocationBudgetTest.class'
+    dependsOn regionPredicatedAggregateAllocationTest
+}
+
+def temporalNodeReaderLifetimeGenericTest = tasks.register('temporalNodeReaderLifetimeGenericTest', Test) {
+    group = 'verification'
+    description = 'Checks temporal reader ownership with generic accessors in a separate JVM.'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform()
+    filter {
+        includeTestsMatching 'io.sirix.query.function.xml.io.TemporalNodeReaderLifetimeTest'
+    }
+    def standardTest = tasks.named('test', Test).get()
+    jvmArgs = standardTest.jvmArgs
+    minHeapSize = standardTest.minHeapSize
+    maxHeapSize = standardTest.maxHeapSize
+    systemProperties = standardTest.systemProperties
+    systemProperty 'org.sirix.xquery.optimize.accessor', 'false'
+}
+
+tasks.named('test', Test).configure {
+    systemProperty 'org.sirix.xquery.optimize.accessor', System.getProperty('org.sirix.xquery.optimize.accessor', 'true')
+    dependsOn temporalNodeReaderLifetimeGenericTest
+}
+
+// Thresholds are startup constants: exercise independent keys and legacy child-only overrides
+// in fresh JVMs, without changing the thresholds used by query work-budget tests.
+def translatorThresholdTests = ['independent', 'legacy'].collect { mode ->
+    tasks.register("translatorThreshold${mode.capitalize()}Test", Test) {
+        group = 'verification'
+        description = "Checks ${mode} translator threshold configuration in a separate JVM."
+        testClassesDirs = sourceSets.test.output.classesDirs
+        classpath = sourceSets.test.runtimeClasspath
+        useJUnitPlatform()
+        filter { includeTestsMatching 'io.sirix.query.SirixTranslatorThresholdTest' }
+        def standardTest = tasks.named('test', Test).get()
+        jvmArgs = standardTest.jvmArgs
+        minHeapSize = standardTest.minHeapSize
+        maxHeapSize = standardTest.maxHeapSize
+        systemProperties = new LinkedHashMap(standardTest.systemProperties)
+        systemProperty 'org.sirix.xquery.optimize.child.threshold', '17'
+        systemProperties.remove('org.sirix.xquery.optimize.descendant.threshold')
+        if (mode == 'independent') {
+            systemProperty 'org.sirix.xquery.optimize.descendant.threshold', '31'
+        }
+        systemProperty 'sirix.test.threshold.case', mode
+    }
+}
+tasks.named('test', Test).configure { dependsOn translatorThresholdTests }
+
+// Scale-bench runner: shreds a configurable record count and runs all 9
+// analytical queries, printing ms and result sizes. Usage (via Gradle):
+//   ./gradlew :sirix-query:scaleBench -Pscale.args="10000000 false 1" \
+//       -Pscale.jvmArgs="-Dsirix.compression=none -Dprojection=true"
+tasks.register('scaleBench', JavaExec) {
+    group = 'verification'
+    description = 'Run ScaleBenchMain (shred + 9 analytical queries).'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'io.sirix.query.bench.ScaleBenchMain'
+    def scaleArgsStr = (findProperty('scale.args') ?: '').toString()
+    args = scaleArgsStr.isEmpty() ? [] : scaleArgsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx12g'
+    ]
+    def extraScaleJvmArgs = (findProperty('scale.jvmArgs') ?: '').toString().trim()
+    if (!extraScaleJvmArgs.isEmpty()) {
+        jvmArgs = baseJvmArgs + extraScaleJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+    } else {
+        jvmArgs = baseJvmArgs
+    }
+}
+
+// DuckDB head-to-head runner over an existing shredded DB (see
+// docs/COMPARISON_DUCKDB.md; the DuckDB side is bench/duck_bench.py). Usage:
+//   ./gradlew :sirix-query:duckBench -Pduck.args="/tmp/sirix-100m 3 20 true"
+tasks.register('duckBench', JavaExec) {
+    group = 'verification'
+    description = 'Run SirixVsDuckBenchMain (9 analytical queries over an existing DB).'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.sirix.query.bench.SirixVsDuckBenchMain'
+    def duckArgsStr = (findProperty('duck.args') ?: '').toString()
+    args = duckArgsStr.isEmpty() ? [] : duckArgsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def duckJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx8g'
+    ]
+    def extraDuckJvmArgs = (findProperty('duck.jvmArgs') ?: '').toString().trim()
+    if (!extraDuckJvmArgs.isEmpty()) {
+        jvmArgs = duckJvmArgs + extraDuckJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+    } else {
+        jvmArgs = duckJvmArgs
+    }
+}
+
+// ClickBench loader: shreds the hits records into a Sirix JSON resource and prints
+// ClickBench's "Load time:" / "Data size:" lines. Usage:
+//   ./gradlew :sirix-query:clickBenchLoad -Pclickbench.args="/tmp/cb-1m generate:1000000"
+//   ./gradlew :sirix-query:clickBenchLoad -Pclickbench.args="/tmp/cb-full /data/hits.json"
+tasks.register('clickBenchLoad', JavaExec) {
+    group = 'verification'
+    description = 'Load the ClickBench hits dataset into a SirixDB JSON resource.'
+    classpath = sourceSets.main.runtimeClasspath
+    if (project.hasProperty('enterprise.jars')) {
+        classpath += files(project.property('enterprise.jars').toString().split(':'))
+    }
+    mainClass = 'io.sirix.query.bench.clickbench.ClickBenchLoadMain'
+    def argsStr = (findProperty('clickbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx12g'
+    ]
+    def extraJvmArgs = (findProperty('clickbench.jvmArgs') ?: '').toString().trim()
+    jvmArgs = extraJvmArgs.isEmpty()
+        ? baseJvmArgs
+        : baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+}
+
+tasks.register('clickBenchMaintenance', JavaExec) {
+    group = 'verification'
+    description = 'Run fixed-heap AUTO-global ordinary projection maintenance.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'io.sirix.query.bench.clickbench.ClickBenchMaintenanceMain'
+    def argsStr = (findProperty('clickbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx4g'
+    ]
+    def extraJvmArgs = (findProperty('clickbench.jvmArgs') ?: '').toString().trim()
+    jvmArgs = extraJvmArgs.isEmpty()
+        ? baseJvmArgs
+        : baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+}
+
+tasks.register('clickBenchAppendSaturation', JavaExec) {
+    group = 'verification'
+    description = 'Run the canonical p=1/q=1 async append saturation arm.'
+    dependsOn(tasks.named('generateHftTestBuildIdentity'))
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'io.sirix.access.trx.page.AppendSaturationProcess'
+    def argsStr = (findProperty('clickbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx4g'
+    ]
+    def extraJvmArgs = (findProperty('clickbench.jvmArgs') ?: '').toString().trim()
+    jvmArgs = extraJvmArgs.isEmpty()
+        ? baseJvmArgs
+        : baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+}
+
+tasks.register('printClickBenchRuntimeClasspath') {
+    group = 'verification'
+    description = 'Print the normalized-input classpath for ClickBench HFT gates.'
+    dependsOn(tasks.named('generateHftBuildIdentity'))
+    doLast {
+        println sourceSets.main.runtimeClasspath.asPath
+    }
+}
+
+tasks.register('printClickBenchTestRuntimeClasspath') {
+    group = 'verification'
+    description = 'Print the normalized-input test classpath for append-saturation HFT gates.'
+    dependsOn(tasks.named('generateHftTestBuildIdentity'))
+    doLast {
+        println sourceSets.test.runtimeClasspath.asPath
+    }
+}
+
+// ClickBench synthetic data writer: emits the same records the loader's
+// "generate:<rows>" source produces, so a reference engine can read byte-identical
+// data. Usage:
+//   ./gradlew :sirix-query:clickBenchGenerate -Pclickbench.args="/tmp/hits.json 200000 42"
+tasks.register('clickBenchGenerate', JavaExec) {
+    group = 'verification'
+    description = 'Write the synthetic ClickBench hits dataset to a JSON file.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'io.sirix.query.bench.clickbench.ClickBenchGenerateMain'
+    def argsStr = (findProperty('clickbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    jvmArgs = [
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xmx2g'
+    ]
+}
+
+// ClickBench runner: runs the 43 queries under the ClickBench protocol. Usage:
+//   ./gradlew :sirix-query:clickBench -Pclickbench.args="/tmp/cb-1m --tries 3 --json /tmp/cb.json"
+//   ./gradlew :sirix-query:clickBench -Pclickbench.args="/tmp/cb-1m --tries 1 --dump /tmp/cb-results"
+tasks.register('clickBench', JavaExec) {
+    group = 'verification'
+    description = 'Run the 43 ClickBench queries against a loaded SirixDB resource.'
+    classpath = sourceSets.main.runtimeClasspath
+    // Enterprise backend A/B: -Penterprise.jars=jar1:jar2 appends provider jars (e.g. the
+    // io_uring StorageProvider) — SPI discovery does the rest.
+    if (project.hasProperty('enterprise.jars')) {
+        classpath += files(project.property('enterprise.jars').toString().split(':'))
+    }
+    mainClass = 'io.sirix.query.bench.clickbench.ClickBenchRunMain'
+    def argsStr = (findProperty('clickbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    // C2, not the Graal JIT, for the query JVM: on GraalVM the JVMCI compiler takes seconds to compile
+    // the mega-kernels, so the "hot" tries of a short query run C1 code (100M q39: 0.49 s under Graal,
+    // 0.065 s under C2 — the whole q36–q42 family swung 3–6× between legs for this reason alone). The
+    // Unlock flag makes the switch a no-op on a plain HotSpot build, where the flag is experimental.
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-XX:+UnlockExperimentalVMOptions',
+        '-XX:-UseJVMCICompiler',
+        '-Xms6g',
+        '-Xmx14g',
+        '-Dsirix.offheap.bytes=10737418240',
+        // Keep eager residency at the campaign's 5 GiB budget in every query entry point.
+        '-Dsirix.projection.eagerMaterializeBytes=5368709120'
+    ]
+    def extraJvmArgs = (findProperty('clickbench.jvmArgs') ?: '').toString().trim()
+    jvmArgs = extraJvmArgs.isEmpty()
+        ? baseJvmArgs
+        : baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+}
+
+// Bulk-ingest probe: parallel/partitioned load arms over the hits shape, selected by
+// -Dprobe.* switches (see docs/CLICKBENCH.md, "Import and decomposition harnesses"). Usage:
+//   ./gradlew :sirix-query:clickBenchParallelLoadProbe -Pclickbench.args="/tmp/cb-probe 1000000 1" \
+//       -Pclickbench.jvmArgs="-Dprobe.bulk=true -Dprobe.parallelImport=true -Dprobe.file=/data/hits.json"
+tasks.register('clickBenchParallelLoadProbe', JavaExec) {
+    group = 'verification'
+    description = 'Measure bulk/parallel ClickBench ingest arms against the cursor arm.'
+    classpath = sourceSets.main.runtimeClasspath
+    if (project.hasProperty('enterprise.jars')) {
+        classpath += files(project.property('enterprise.jars').toString().split(':'))
+    }
+    mainClass = 'io.sirix.query.bench.clickbench.ClickBenchParallelLoadProbe'
+    def argsStr = (findProperty('clickbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx12g'
+    ]
+    def extraJvmArgs = (findProperty('clickbench.jvmArgs') ?: '').toString().trim()
+    jvmArgs = extraJvmArgs.isEmpty()
+        ? baseJvmArgs
+        : baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+}
+
+// Partition-decomposition differential: every query's composite formulation against the
+// single-resource ground truth, over two databases holding the same rows. Usage:
+//   ./gradlew :sirix-query:clickBenchCompositeDifferential \
+//       -Pclickbench.args="/tmp <singleDb> hits <compositeDb> 4"
+tasks.register('clickBenchCompositeDifferential', JavaExec) {
+    group = 'verification'
+    description = 'Differentially verify the partitioned ClickBench query decomposition.'
+    classpath = sourceSets.main.runtimeClasspath
+    if (project.hasProperty('enterprise.jars')) {
+        classpath += files(project.property('enterprise.jars').toString().split(':'))
+    }
+    mainClass = 'io.sirix.query.bench.clickbench.ClickBenchCompositeDifferentialMain'
+    def argsStr = (findProperty('clickbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx12g'
+    ]
+    def extraJvmArgs = (findProperty('clickbench.jvmArgs') ?: '').toString().trim()
+    jvmArgs = extraJvmArgs.isEmpty()
+        ? baseJvmArgs
+        : baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+}
+
+// One-pass projection cost: bare / armed-one-pass / bare-then-post-pass, interleaved per rep.
+// The heap default matches the arms published in docs/BULK_IMPORT.md. Usage:
+//   ./gradlew :sirix-query:clickBenchProjectionCost -Pclickbench.args="/data/hits-1m.json /var/tmp/cost 3" \
+//       -Pclickbench.jvmArgs="-Dsirix.projection.globalDict=never -Dcost.expectedRows=1000000"
+tasks.register('clickBenchProjectionCost', JavaExec) {
+    group = 'verification'
+    description = 'Measure the parallel import\'s one-pass projection build against a post-pass build.'
+    classpath = sourceSets.main.runtimeClasspath
+    if (project.hasProperty('enterprise.jars')) {
+        classpath += files(project.property('enterprise.jars').toString().split(':'))
+    }
+    mainClass = 'io.sirix.query.bench.clickbench.ClickBenchParallelProjectionCostMain'
+    def argsStr = (findProperty('clickbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx6g'
+    ]
+    def extraJvmArgs = (findProperty('clickbench.jvmArgs') ?: '').toString().trim()
+    jvmArgs = extraJvmArgs.isEmpty()
+        ? baseJvmArgs
+        : baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+}
+
+// PATH/CAS/NAME maintenance cost: bare import against the same import with four definitions
+// catalogued, interleaved per rep. Usage:
+//   ./gradlew :sirix-query:clickBenchPrimitiveIndexCost -Pclickbench.args="/data/hits-1m.json /var/tmp/idxcost 3"
+tasks.register('clickBenchPrimitiveIndexCost', JavaExec) {
+    group = 'verification'
+    description = 'Measure PATH/CAS/NAME maintenance cost inside the parallel bulk import.'
+    classpath = sourceSets.main.runtimeClasspath
+    if (project.hasProperty('enterprise.jars')) {
+        classpath += files(project.property('enterprise.jars').toString().split(':'))
+    }
+    mainClass = 'io.sirix.query.bench.clickbench.ClickBenchPrimitiveIndexImportCostMain'
+    def argsStr = (findProperty('clickbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx6g'
+    ]
+    def extraJvmArgs = (findProperty('clickbench.jvmArgs') ?: '').toString().trim()
+    jvmArgs = extraJvmArgs.isEmpty()
+        ? baseJvmArgs
+        : baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+}
+
+// JSONBench loader: shreds the Bluesky firehose events (NDJSON, optionally gzipped)
+// into a Sirix JSON resource and prints "Load time:" / "Data size:". Usage:
+//   ./gradlew :sirix-query:jsonBenchLoad -Pjsonbench.args="/tmp/jb/db-1m /tmp/jb/data/file_0001.json.gz"
+tasks.register('jsonBenchLoad', JavaExec) {
+    group = 'verification'
+    description = 'Load the JSONBench Bluesky dataset into a SirixDB JSON resource.'
+    classpath = sourceSets.main.runtimeClasspath
+    if (project.hasProperty('enterprise.jars')) {
+        classpath += files(project.property('enterprise.jars').toString().split(':'))
+    }
+    mainClass = 'io.sirix.query.bench.jsonbench.JsonBenchLoadMain'
+    def argsStr = (findProperty('jsonbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx12g'
+    ]
+    def extraJvmArgs = (findProperty('jsonbench.jvmArgs') ?: '').toString().trim()
+    jvmArgs = extraJvmArgs.isEmpty()
+        ? baseJvmArgs
+        : baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+}
+
+// JSONBench runner: runs the 5 Bluesky queries against a loaded resource. Usage:
+//   ./gradlew :sirix-query:jsonBench -Pjsonbench.args="/tmp/jb/db-1m --tries 3 --json /tmp/jb.json"
+//   ./gradlew :sirix-query:jsonBench -Pjsonbench.args="/tmp/jb/db-1m --tries 1 --dump /tmp/jb/dump-sirix"
+tasks.register('jsonBench', JavaExec) {
+    group = 'verification'
+    description = 'Run the 5 JSONBench queries against a loaded SirixDB resource.'
+    classpath = sourceSets.main.runtimeClasspath
+    if (project.hasProperty('enterprise.jars')) {
+        classpath += files(project.property('enterprise.jars').toString().split(':'))
+    }
+    mainClass = 'io.sirix.query.bench.jsonbench.JsonBenchRunMain'
+    def argsStr = (findProperty('jsonbench.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx12g'
+    ]
+    def extraJvmArgs = (findProperty('jsonbench.jvmArgs') ?: '').toString().trim()
+    jvmArgs = extraJvmArgs.isEmpty()
+        ? baseJvmArgs
+        : baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+}
+
+def bitemporalJvmArgs = [
+    '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+    '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+    '--add-modules', 'jdk.incubator.vector',
+    '--enable-native-access=ALL-UNNAMED',
+    '--enable-preview',
+    '-Xms512m',
+    '-Xmx2g',
+    '-XX:MaxDirectMemorySize=1g'
+]
+
+tasks.register('bitemporalGenerate', JavaExec) {
+    group = 'verification'
+    description = 'Generate the deterministic SH1 bitemporal event stream.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'io.sirix.query.bench.bitemporal.BitemporalGenerateMain'
+    def argsStr = (findProperty('bitemporal.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    jvmArgs = bitemporalJvmArgs
+}
+
+tasks.register('bitemporalSirixLoad', JavaExec) {
+    group = 'verification'
+    description = 'Load an SH1 stream into revisioned Sirix resources.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'io.sirix.query.bench.bitemporal.BitemporalSirixLoadMain'
+    def argsStr = (findProperty('bitemporal.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    jvmArgs = bitemporalJvmArgs
+}
+
+tasks.register('bitemporalSirixRun', JavaExec) {
+    group = 'verification'
+    description = 'Run and canonicalize the twelve SH1 queries in Sirix.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'io.sirix.query.bench.bitemporal.BitemporalSirixRunMain'
+    def argsStr = (findProperty('bitemporal.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    jvmArgs = bitemporalJvmArgs
+}
+
+// Correctness-validation runner: prints each scale-bench query's actual
+// result against an existing shredded DB so we can diff against DuckDB /
+// other reference engines. Usage:
+//   ./gradlew :sirix-query:validateScaleResults \
+//       -Pvalidate.args="" \
+//       -Pvalidate.jvmArgs="-Dsirix.db=/tmp/sirix-scale-bench14464799191471130103"
+tasks.register('validateScaleResults', JavaExec) {
+    group = 'verification'
+    description = 'Print actual scale-bench query results from a pre-shredded DB.'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'io.sirix.query.bench.ValidateScaleResults'
+    def argsStr = (findProperty('validate.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    def baseJvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms4g',
+        '-Xmx12g'
+    ]
+    def extraJvmArgs = (findProperty('validate.jvmArgs') ?: '').toString().trim()
+    if (!extraJvmArgs.isEmpty()) {
+        jvmArgs = baseJvmArgs + extraJvmArgs.split(/\s+/).findAll { !it.isEmpty() }
+    } else {
+        jvmArgs = baseJvmArgs
+    }
+}
+
+// Write-path smoke runner (create/shred/commit/reopen/read + mmap remap). Runs
+// the exact same NativeWriteSmokeMain that the native binary builds, so the
+// write path can be validated on the JVM before paying for a native compile.
+//   ./gradlew :sirix-query:writeSmoke [-Pwrite.args="/tmp/somedir"]
+tasks.register('writeSmoke', JavaExec) {
+    group = 'verification'
+    description = 'Run NativeWriteSmokeMain on the JVM (write-path smoke).'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'io.sirix.query.bench.NativeWriteSmokeMain'
+    def argsStr = (findProperty('write.args') ?: '').toString()
+    args = argsStr.isEmpty() ? [] : argsStr.split(/\s+/).findAll { !it.isEmpty() }
+    jvmArgs = [
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED',
+        '--enable-preview',
+        '-Xms1g',
+        '-Xmx4g'
+    ]
+}
+
+// Task to run only native-image smoke tests on JVM (for validation before native compilation)
+tasks.register('nativeImageSmokeTest', Test) {
+    description = 'Run native-image smoke tests on JVM'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform {
+        includeTags 'native-image'
+    }
+    jvmArgs = [
+        '--enable-preview',
+        '--add-opens', 'java.base/sun.nio.ch=ALL-UNNAMED',
+        '--add-opens', 'java.base/java.nio=ALL-UNNAMED',
+        '--add-modules', 'jdk.incubator.vector',
+        '--enable-native-access=ALL-UNNAMED'
+    ]
+    minHeapSize = '2g'
+    maxHeapSize = '4g'
+}
+
+// FIXED UPSTREAM in the EA channel: graalvm-25.3.4.1-dev (native-image 2026-08-18) instruments
+// cleanly with jline present, so this exclusion only matters for GA toolchains.
+// PGO instrumentation crashes GraalVM's register allocator (25.0.3 and 25.0.4:
+// "mismatched definition: r10|QWORD != r10|QWORD[.]") while compiling the FFM UPCALL stub that
+// jline's terminal provider registers (an int->void signal handler) — the only upcall in the
+// dependency graph. The benchmark mains never touch a terminal, so the instrumented image simply
+// builds without jline; the final --pgo build keeps the full classpath (profiles are keyed by
+// method, missing entries are neutral).
+if (project.hasProperty('pgo-instrument') && !project.hasProperty('pgo-keep-jline')) {
+    configurations.matching { it.name == 'nativeImageClasspath' }.configureEach {
+        exclude group: 'org.jline'
+    }
+}
+
+// GraalVM Native Image Configuration
+graalvmNative {
+    registerTestBinary("smokeTest") {
+        usingSourceSet(sourceSets.test)
+        forTestTask(tasks.named("nativeImageSmokeTest"))
+    }
+    binaries {
+        configureEach {
+            // Group-kernel bounds mode is an image build choice; the final field is folded away.
+            buildArgs.add("-Dsirix.aggregation.debug=${System.getProperty('sirix.aggregation.debug', 'false')}")
+        }
+        // Smoke test binary (compiled to native image via nativeSmokeTest task)
+        smokeTest {
+            // Preview features and vector API
+            buildArgs.add('--enable-preview')
+            buildArgs.add('--enable-native-access=ALL-UNNAMED')
+            buildArgs.add('--add-modules=jdk.incubator.vector')
+            buildArgs.add('-H:+ForeignAPISupport')
+            buildArgs.add('-H:+UnlockExperimentalVMOptions')
+            buildArgs.add('-H:+VectorAPISupport')
+            // Module exports for JNA/JNR/JNI
+            buildArgs.add('--add-exports=java.base/jdk.internal.ref=ALL-UNNAMED')
+            buildArgs.add('--add-exports=java.base/sun.nio.ch=ALL-UNNAMED')
+            buildArgs.add('--add-exports=jdk.unsupported/sun.misc=ALL-UNNAMED')
+            buildArgs.add('--add-opens=java.base/java.lang=ALL-UNNAMED')
+            buildArgs.add('--add-opens=java.base/java.lang.reflect=ALL-UNNAMED')
+            buildArgs.add('--add-opens=java.base/java.io=ALL-UNNAMED')
+            buildArgs.add('--add-opens=java.base/java.util=ALL-UNNAMED')
+            // Logging frameworks - build time
+            buildArgs.add('--initialize-at-build-time=org.slf4j')
+            buildArgs.add('--initialize-at-build-time=ch.qos.logback')
+            buildArgs.add('--initialize-at-build-time=org.xml.sax.helpers')
+            // Jackson - build time
+            buildArgs.add('--initialize-at-build-time=com.fasterxml.jackson')
+            // Sirix FFI components - run time
+            buildArgs.add('--initialize-at-run-time=io.sirix.io.bytepipe.FFILz4Compressor')
+            // JLine terminal providers - run time
+            buildArgs.add('--initialize-at-run-time=org.jline.terminal.impl')
+            // Use G1 GC
+            buildArgs.add('--gc=G1')
+            // Quick build for faster test compilation
+            quickBuild = true
+            // Allocate memory to the native-image compiler
+            def builderXmx = project.findProperty('native.builderXmx')
+            if (builderXmx) {
+                jvmArgs.add("-Xmx${builderXmx}")
+            } else {
+                jvmArgs.add('-XX:MaxRAMPercentage=80')
+            }
+        }
+        main {
+            // imageName/mainClass are overridable so the same fully-tuned binary
+            // recipe can build either the scale bench (default) or the native
+            // write-path smoke:
+            //   ./gradlew :sirix-query:nativeCompile \
+            //       -Pnative.mainClass=io.sirix.query.bench.NativeWriteSmokeMain \
+            //       -Pnative.imageName=sirix-write-smoke
+            imageName = (project.findProperty('native.imageName') ?: 'sirix-bench').toString()
+            mainClass = (project.findProperty('native.mainClass') ?: 'io.sirix.query.bench.ScaleBenchMain').toString()
+            sharedLibrary = false
+            // Optional optimization for toolchains that can compile constant FFM adapters:
+            // -Pnative.preinitializeDowncalls=true. Keep the portable resource defaults and the
+            // smoke-test binary unchanged. The argument is defined once, above the test task.
+            buildArgs.addAll(nativeDowncallPreinitializeArgs(nativeDowncallPreinitializeRequested))
+            // Preview features and vector API
+            buildArgs.add('--enable-preview')
+            buildArgs.add('--enable-native-access=ALL-UNNAMED')
+            buildArgs.add('--add-modules=jdk.incubator.vector')
+            buildArgs.add('-H:+ForeignAPISupport')
+            buildArgs.add('-H:+UnlockExperimentalVMOptions')
+            buildArgs.add('-H:+VectorAPISupport')
+            // MMStorage no longer closes an Arena.ofShared() in native images:
+            // io.sirix.io.SharedArenas routes shared-access arenas to
+            // Arena.ofAuto() (GC-reclaimed, close is a no-op) when running as a
+            // native image, so -H:+SharedArenaSupport is not needed and we keep
+            // -H:+VectorAPISupport for the SIMD kernels. (Forcing the old path
+            // with -Dsirix.arena.strategy=shared still trips
+            // SubstrateOptimizeSharedArenaAccessPhase at *build* time and
+            // closeScope0Unsupported at *run* time — see docs/NATIVE_IMAGE.md.)
+            buildArgs.add('--no-fallback')
+            // Module exports for JNA/JNR/JNI
+            buildArgs.add('--add-exports=java.base/jdk.internal.ref=ALL-UNNAMED')
+            buildArgs.add('--add-exports=java.base/sun.nio.ch=ALL-UNNAMED')
+            buildArgs.add('--add-exports=jdk.unsupported/sun.misc=ALL-UNNAMED')
+            buildArgs.add('--add-opens=java.base/java.lang=ALL-UNNAMED')
+            buildArgs.add('--add-opens=java.base/java.lang.reflect=ALL-UNNAMED')
+            buildArgs.add('--add-opens=java.base/java.io=ALL-UNNAMED')
+            buildArgs.add('--add-opens=java.base/java.util=ALL-UNNAMED')
+            // Resource includes
+            buildArgs.add('-H:IncludeResources=.*\\.properties$')
+            buildArgs.add('-H:IncludeResources=.*\\.xml$')
+            buildArgs.add('-H:IncludeResources=.*\\.json$')
+            buildArgs.add('-H:IncludeResources=org/jline/.*')
+            buildArgs.add('-H:IncludeResources=jni/.*')
+            buildArgs.add('-H:IncludeResources=com/sun/jna/.*')
+            buildArgs.add('-H:IncludeResources=net/jpountz/.*')
+            // Logging frameworks - build time
+            buildArgs.add('--initialize-at-build-time=org.slf4j')
+            buildArgs.add('--initialize-at-build-time=ch.qos.logback')
+            buildArgs.add('--initialize-at-build-time=org.xml.sax.helpers')
+            // Jackson - build time (used for JSON serialization in sirix-core)
+            buildArgs.add('--initialize-at-build-time=com.fasterxml.jackson')
+            // Exclude problematic library-support.jar substitutions
+            buildArgs.add('--exclude-config')
+            buildArgs.add('library-support.jar')
+            buildArgs.add('META-INF/native-image/.*')
+            // Sirix FFI components - run time
+            buildArgs.add('--initialize-at-run-time=io.sirix.io.bytepipe.FFILz4Compressor')
+            // JLine terminal providers - run time (they detect terminal at runtime)
+            buildArgs.add('--initialize-at-run-time=org.jline.terminal.impl')
+            // Use G1 GC for better latency and throughput at runtime
+            buildArgs.add('--gc=G1')
+            // Set max heap for the native image runtime. 24g matches the
+            // JVM -Xmx used for the ScaleBenchMain 100M workload — the
+            // brackit-scale-bench exercises ~18 GB RSS (page cache +
+            // projection index + first-query warmup), so a 4 GB cap
+            // triggers OOM. 24 GB leaves the host with ~7 GB for the
+            // kernel page cache + other processes on a 31 GB machine.
+            buildArgs.add('-R:MaxHeapSize=24g')
+            // Optimization level 3 + native-CPU codegen so AVX-512 / AVX2 intrinsics fire
+            buildArgs.add('-O3')
+            buildArgs.add('-march=native')
+
+            // Profile-Guided Optimization (PGO) support
+            // Step 1: Build instrumented binary: ./gradlew :sirix-query:nativeCompile -Ppgo-instrument
+            // Step 2: Run workload to collect profile: ./sirix-shell < workload.xq (generates default.iprof)
+            // Step 3: Build optimized binary: ./gradlew :sirix-query:nativeCompile -Ppgo=default.iprof
+            if (project.hasProperty('pgo-instrument')) {
+                buildArgs.add('--pgo-instrument')
+                // Graal 25.0.3 crashes with "mismatched definition: r10|QWORD != r10|QWORD[.]"
+                // (a register-allocator assertion) when instrumenting under -march=native.
+                // The PROFILE does not need native codegen — only the final --pgo build does,
+                // and iprof profiles are march-agnostic. Last -march wins.
+                buildArgs.add('-march=compatibility')
+            }
+            if (project.hasProperty('pgo')) {
+                buildArgs.add("--pgo=${project.findProperty('pgo')}")
+                // PGO compiles every unit outside the top 99.9 % of the profile mass as "cold"
+                // (economy configuration: no inlining, GC slow-path allocation). Which units fall
+                // into that set changes from one training run to the next, and for the
+                // sub-millisecond queries it has included the parser, the AST rewrites and the
+                // tuple/ordering code, moving their latency by about 10 % between two trainings.
+                // Full coverage compiles every unit at the regular tier: those queries run 20-30 %
+                // faster and two trainings agree within 1-3 %, for a larger binary (62 -> 126 MB).
+                // Oracle GraalVM only, like --pgo itself (requires -H:+UnlockExperimentalVMOptions).
+                buildArgs.add('-H:CAIRegularCompilationCoverage=1.0')
+            }
+
+            // Enable verbose output for debugging
+            verbose = true
+            // quickBuild bypasses the full -O3 graph optimization stack and
+            // builds in ~1-2 min vs ~15 min for a full build. Opt out via
+            // -Pquick-build=false when you want the final PGO-tuned image.
+            quickBuild = !"false".equalsIgnoreCase((String) project.findProperty('quick-build'))
+            // Allocate memory to the native-image compiler. Default 65% so a
+            // fresh Gradle daemon + a live Sirix JVM can coexist on a 31 GB host;
+            // pass -Pnative.builderXmx=10g to put a hard cap on the builder heap
+            // when other agents/suites are sharing the box.
+            def builderXmx = project.findProperty('native.builderXmx')
+            if (builderXmx) {
+                jvmArgs.add("-Xmx${builderXmx}")
+            } else {
+                jvmArgs.add('-XX:MaxRAMPercentage=65')
+            }
+        }
+    }
+    toolchainDetection = false
+}

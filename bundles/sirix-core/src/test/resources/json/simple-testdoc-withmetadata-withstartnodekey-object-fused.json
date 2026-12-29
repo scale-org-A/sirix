@@ -1,0 +1,59 @@
+{
+  "key": "head",
+  "metadata": {
+    "nodeKey": 3,
+    "hash": "0000000000000000",
+    "type": "OBJECT_NAMED_OBJECT",
+    "lastModifiedRevision": 1,
+    "previousRevision": -1,
+    "descendantCount": 4,
+    "childCount": 2
+  },
+  "value": [
+    {
+      "key": "test",
+      "metadata": {
+        "nodeKey": 4,
+        "hash": "0000000000000000",
+        "type": "OBJECT_NAMED_ARRAY",
+        "lastModifiedRevision": 1,
+        "previousRevision": -1,
+        "descendantCount": 2,
+        "childCount": 2
+      },
+      "value": [
+        {
+          "metadata": {
+            "nodeKey": 5,
+            "hash": "0000000000000000",
+            "type": "STRING_VALUE",
+            "lastModifiedRevision": 1,
+            "previousRevision": -1
+          },
+          "value": "it works, again"
+        },
+        {
+          "metadata": {
+            "nodeKey": 6,
+            "hash": "0000000000000000",
+            "type": "BOOLEAN_VALUE",
+            "lastModifiedRevision": 1,
+            "previousRevision": -1
+          },
+          "value": true
+        }
+      ]
+    },
+    {
+      "key": "superb",
+      "metadata": {
+        "nodeKey": 7,
+        "hash": "0000000000000000",
+        "type": "OBJECT_NAMED_NUMBER",
+        "lastModifiedRevision": 1,
+        "previousRevision": -1
+      },
+      "value": 100
+    }
+  ]
+}

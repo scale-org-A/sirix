@@ -1,0 +1,179 @@
+package io.sirix.access.trx.node;
+
+import io.sirix.access.trx.RevisionEpochTracker;
+import io.sirix.access.DatabaseNotifications;
+import io.sirix.api.NodeCursor;
+import io.sirix.api.NodeReadOnlyTrx;
+import io.sirix.api.NodeTrx;
+import io.sirix.api.ResourceSession;
+import io.sirix.api.StorageEngineReader;
+import io.sirix.api.StorageEngineWriter;
+import io.sirix.index.Indexes;
+import io.sirix.index.hot.HOTCommitNormalizer;
+import io.sirix.io.Reader;
+import io.sirix.page.RevisionRootPage;
+import io.sirix.page.UberPage;
+
+import java.nio.file.Path;
+import org.jspecify.annotations.Nullable;
+import java.util.concurrent.locks.Lock;
+import java.util.function.IntConsumer;
+
+public interface InternalResourceSession<R extends NodeReadOnlyTrx & NodeCursor, W extends NodeTrx & NodeCursor>
+    extends ResourceSession<R, W> {
+  /**
+   * Abort the write-transaction.
+   */
+  enum Abort {
+    /**
+     * Yes, abort.
+     */
+    YES,
+
+    /**
+     * No, don't abort.
+     */
+    NO
+  }
+
+  Reader createReader();
+
+  /**
+   * Lazily acquire this session's bounded normalization workspace. Only the exclusive writer may use
+   * it, after pending writes finish; normalization clears references before returning. Storage writer
+   * replacement across commits/rollbacks does not replace this workspace.
+   */
+  HOTCommitNormalizer.Scratch getHOTCommitScratch();
+
+  /**
+   * Report that a writer of this session made the index catalogue of {@code revision} durable
+   * ({@code indexes/<revision>.xml}). The session resolves later catalogue lookups from what its
+   * writers reported instead of listing the directory, so every catalogue file a writer creates has
+   * to be reported here, after it exists.
+   *
+   * @param revision the revision the catalogue file is named for
+   * @throws IllegalArgumentException if {@code revision} is negative
+   */
+  void recordSerializedIndexCatalogueRevision(int revision);
+
+  void invalidateIndexCataloguesAfter(int revision);
+
+  /**
+   * Replace a catalogue with persisted definitions in effect at {@code revision}, discarding any
+   * uncommitted definitions. An absent snapshot inherits the preceding persisted catalogue; an
+   * explicitly empty snapshot stops that inheritance.
+   *
+   * @param revision the greatest revision allowed for the persisted snapshot
+   * @param indexes the catalogue to restore
+   * @throws IllegalArgumentException if {@code revision} is negative
+   * @throws NullPointerException if {@code indexes} is null
+   */
+  void restoreIndexCatalogue(int revision, Indexes indexes);
+
+  void prepareRevisionIndexForCommit(int revision);
+
+  Path getCommitFile();
+
+  /** Require marker-driven recovery for durable storage; a no-op for {@code IN_MEMORY}. */
+  void requireCommitRecovery();
+
+  void assertNotInCommitCallback();
+
+  void assertCanRetire();
+
+  DatabaseNotifications getNotifications();
+
+  void runPreCommitCallback(Runnable callback);
+
+  void enqueueNotification(int revision, IntConsumer callback);
+
+  DatabaseNotifications.Retirement retireHistory(int revision);
+
+  @Nullable
+  InternalNodeTrx<?> enterHistoryRetirement(InternalNodeTrx<?> owner);
+
+  void exitHistoryRetirement(@Nullable InternalNodeTrx<?> previous);
+
+  boolean isHistoryRetirementOwner(InternalNodeTrx<?> owner);
+
+  void assertAccess(int revision);
+
+  StorageEngineWriter createPageTransaction(int trxID, int revision, int i, Abort no, boolean isBoundToNodeTrx);
+
+  /**
+   * Variant for pipelined async commits: bases the new page transaction on the given PENDING
+   * (phase-1-complete, not yet hardened) uber page instead of {@code lastCommittedUberPage}, and
+   * skips the crash-recovery truncate check (the commit marker legitimately exists while the previous
+   * epoch hardens in the background). Pass {@code null} for the default behavior.
+   */
+  StorageEngineWriter createPageTransaction(int trxID, int revision, int i, Abort no, boolean isBoundToNodeTrx,
+      UberPage pendingBaseUberPage);
+
+  /**
+   * Remove a node-bound page write transaction from the session's map WITHOUT closing it — used by
+   * pipelined async commits, where the superseded page transaction is closed by the background
+   * hardening thread after the beacon write.
+   */
+  void detachNodePageWriteTransaction(int transactionID);
+
+  /**
+   * Pipelined async commits: register / resolve / clear the PENDING revision root — the
+   * phase-1-complete, canonical in-memory root of a revision whose hardening is still running in the
+   * background. Readers of the pending revision (only the successor epoch can reach it) resolve it
+   * from here, since neither the revisions-file record nor {@code lastCommittedUberPage} exist for it
+   * yet. Depth-1 pipeline ⇒ at most one pending entry.
+   */
+  void putPendingRevisionRoot(int revision, RevisionRootPage rootPage);
+
+  RevisionRootPage getPendingRevisionRoot(int revision);
+
+  void clearPendingRevisionRoot(int revision);
+
+  Lock getCommitLock();
+
+  void setLastCommittedUberPage(UberPage lastUberPage);
+
+  R beginPostCommitReadOnlyTrx(int revision);
+
+  /**
+   * Observe durable revisions asynchronously on the database notification dispatcher, ordered per
+   * resource. Each invocation has a dispatcher-owned read scope pinned to that revision. Use the
+   * supplied revision with independent readers; never borrow a mutable writer cursor. Commit does not
+   * wait for delivery. Same-database callback lifecycle reentry rejects before locks/waits. Close
+   * drains only to its configured deadline, may abandon queued notifications, and retains active
+   * reader ownership on timeout. Failures are reported by the dispatcher and do not veto publication.
+   * Delivery is best effort: capacity overflow drops new work without delaying or vetoing commits.
+   * The callback receives its committed revision number; resume/replay is not provided.
+   */
+  void addRevisionListener(IntConsumer listener);
+
+  void removeRevisionListener(IntConsumer listener);
+
+
+  void closeWriteTransaction(int transactionID);
+
+  void setNodePageWriteTransaction(int transactionID, StorageEngineWriter storageEngineWriter);
+
+  void closeNodePageWriteTransaction(int transactionID);
+
+  void closeReadTransaction(int trxId);
+
+  /**
+   * Drop a storage engine reader from the session's bookkeeping. The reader instance is passed so the
+   * entry is removed only if it is still mapped to exactly that instance.
+   */
+  void closePageReadTransaction(int trxId, StorageEngineReader storageEngineReader);
+
+  /**
+   * Drop a storage engine writer that is not bound to a node transaction from the session's
+   * bookkeeping and release the write lock it holds.
+   */
+  void closePageWriteTransaction(int transactionID, StorageEngineWriter storageEngineWriter);
+
+  /**
+   * Get the revision epoch tracker for MVCC-aware eviction.
+   *
+   * @return the revision epoch tracker
+   */
+  RevisionEpochTracker getRevisionEpochTracker();
+}

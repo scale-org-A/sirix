@@ -1,0 +1,460 @@
+import net.ltgt.gradle.errorprone.CheckSeverity
+import org.gradle.api.GradleException
+import org.gradle.testing.jacoco.tasks.JacocoReport
+import org.jetbrains.kotlin.gradle.dsl.jvm.JvmTargetValidationMode
+import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
+
+buildscript {
+    ext.kotlin_version = '2.5.0'
+    repositories {
+        maven {
+            url "https://plugins.gradle.org/m2/"
+        }
+        mavenCentral()
+    }
+    dependencies {
+        classpath "gradle.plugin.org.kt3k.gradle.plugin:coveralls-gradle-plugin:2.12.2"
+        classpath 'net.researchgate:gradle-release:3.2.0'
+        classpath "com.github.ben-manes:gradle-versions-plugin:0.54.0"
+        classpath "com.gradleup.shadow:shadow-gradle-plugin:9.6.1"
+        classpath "com.diffplug.spotless:spotless-plugin-gradle:8.12.0"
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
+        classpath "org.graalvm.buildtools:native-gradle-plugin:1.1.21"
+        classpath "com.vanniktech:gradle-maven-publish-plugin:0.37.0"
+        classpath "info.solidsoft.gradle.pitest:gradle-pitest-plugin:1.19.0"
+        classpath "net.ltgt.gradle:gradle-errorprone-plugin:5.2.0"
+    }
+}
+
+plugins {
+    id "org.sonarqube" version "7.6.0.18749"
+}
+
+sonarqube {
+    properties {
+        property "sonar.projectKey", "sirixdb_sirix"
+        property "sonar.organization", "sirixdb"
+        property "sonar.host.url", "https://sonarcloud.io"
+        property "sonar.python.coverage.reportPaths", "${rootDir}/build/reports/python/python-coverage.xml"
+        // Root-level Python tests need an explicit test scope; keep module Java/Kotlin tests too.
+        property "sonar.tests", "${rootDir}/.github/scripts/tests,${rootDir}/tests/release,${rootDir}/spec/tools/tests"
+        property "sonar.test.inclusions", ".github/scripts/tests/**,tests/release/**,spec/tools/tests/**,**/src/test/**"
+        // The fixture repository is parser input, not code of this repository.
+        property "sonar.exclusions", "spec/tools/tests/fixtures/**"
+        property "sonar.test.exclusions", "spec/tools/tests/fixtures/**"
+    }
+}
+
+apply from: "${rootDir}/libraries.gradle"
+apply from: "${rootDir}/gradle/nullness-policy.gradle"
+apply from: "${rootDir}/gradle/release-dependencies.gradle"
+
+apply plugin: 'net.researchgate.release'
+
+release {
+    failOnSnapshotDependencies = true
+    failOnUnversionedFiles = false
+    tagTemplate = 'sirix-$version'
+    buildTasks = ['releaseBuild']
+}
+
+task releaseBuild {
+    project.afterEvaluate {
+        dependsOn project.getTasksByName('build', true)
+    }
+}
+
+task travisReleaseSnapshot {
+    if ("${version}".endsWith('SNAPSHOT')) {
+        project.afterEvaluate {
+            dependsOn project.getTasksByName('publishAllPublicationsToMavenRepository', true)
+        }
+    }
+}
+
+// Release publishing is handled by CI workflow on tag push
+// afterReleaseBuild.dependsOn(uploadPublications)
+
+allprojects {
+    group = 'io.sirix'
+
+    apply plugin: 'com.github.kt3k.coveralls'
+    apply plugin: 'idea'
+
+    repositories {
+        if (providers.gradleProperty('useMavenLocal').map { it.toBoolean() }.getOrElse(false)) {
+            mavenLocal {
+                content {
+                    includeGroup 'io.sirix'
+                }
+            }
+        }
+        mavenCentral()
+        maven {
+            url = "https://central.sonatype.com/repository/maven-snapshots/"
+            content {
+                includeGroup 'io.sirix'
+            }
+        }
+    }
+
+    // brackit is developed alongside sirix and is consumed as a moving SNAPSHOT between its
+    // releases, so Gradle's default of trusting a cached changing module for 24 hours resolves a
+    // version of it that no longer exists anywhere. That failure is silent and asymmetric: one
+    // lane passing --refresh-dependencies compiles against today's brackit while every other
+    // lane compiles against yesterday's, and the error surfaces as a missing symbol rather than
+    // a stale cache.
+    configurations.configureEach {
+        resolutionStrategy {
+            cacheChangingModulesFor 0, 'seconds'
+            cacheDynamicVersionsFor 0, 'seconds'
+        }
+    }
+}
+
+subprojects {
+    apply plugin: 'java'
+    apply plugin: 'java-library'
+    apply plugin: 'com.vanniktech.maven.publish'
+    apply plugin: 'com.github.ben-manes.versions'
+    // Shadow plugin applied selectively in subprojects that need it
+    apply plugin: "com.diffplug.spotless"
+    apply plugin: 'jacoco'
+
+    sourceSets.configureEach {
+        dependencies.add(compileOnlyConfigurationName, implLibraries.jspecify)
+    }
+
+    tasks.named('check') {
+        dependsOn rootProject.tasks.named('verifyNullMarkedPackages')
+    }
+
+    jacoco {
+        // Official Java 25 support; keep the agent and report reader on the same version.
+        toolVersion = '0.8.14'
+    }
+
+    // Instrument only when coverage is actually going to be consumed. The agent rewrites every
+    // loaded class and adds a probe write per branch, which taxes every `gradlew test` run.
+    //
+    // The task graph also enables coverage when a JaCoCo report or Sonar is requested.
+    // A bare `gradlew test` stays uninstrumented.
+    gradle.taskGraph.whenReady { graph ->
+        final boolean coverageWanted = project.hasProperty('coverage') || graph.allTasks.any {
+            it instanceof JacocoReport || it.name.toLowerCase().startsWith('sonar')
+        }
+        tasks.withType(Test).configureEach {
+            jacoco.enabled = coverageWanted
+        }
+    }
+
+    // Descendant-count tests (sirix-core io.sirix.counts.CountSteps): -Dsirix.counts.planned=run
+    // forces the planned tests on in every module, and the gate of their work counters is on in
+    // every test JVM.
+    tasks.withType(Test).configureEach {
+        systemProperty 'sirix.counts.workDiag', System.getProperty('sirix.counts.workDiag', 'true')
+        if (System.getProperty('sirix.counts.planned') != null) {
+            systemProperty 'sirix.counts.planned', System.getProperty('sirix.counts.planned')
+        }
+    }
+
+    tasks.named('jacocoTestReport') {
+        dependsOn tasks.named('test')
+        reports {
+            xml.required = true
+            html.required = true
+        }
+        // The generated/vendored trees say nothing about this project's own coverage. Filtered
+        // lazily: resolving classDirectories.files here would flatten a live FileCollection into a
+        // plain file list, dropping its builtBy wiring to `classes` (and breaking the configuration
+        // cache) — which is what made the explicit dependsOn above necessary in the first place.
+        classDirectories.setFrom(sourceSets.main.output.classesDirs.asFileTree.matching {
+            exclude '**/generated/**'
+        })
+    }
+
+    tasks.withType(KotlinJvmCompile).configureEach {
+        jvmTargetValidationMode.set(JvmTargetValidationMode.WARNING)
+    }
+
+    java {
+        toolchain {
+            languageVersion = JavaLanguageVersion.of(25)
+        }
+        sourceCompatibility = JavaVersion.VERSION_25
+        targetCompatibility = JavaVersion.VERSION_25
+    }
+
+
+    javadoc {
+        failOnError = false
+        options {
+            addStringOption('-release', '25')
+            addBooleanOption('-enable-preview', true)
+        }
+    }
+
+    compileJava {
+        options.compilerArgs += ["--enable-preview",
+                                 "--add-modules=jdk.incubator.vector",
+                                 "--add-exports=java.base/jdk.internal.ref=ALL-UNNAMED",
+                                 "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED",
+                                 "--add-exports=jdk.unsupported/sun.misc=ALL-UNNAMED",
+                                 "--add-exports=jdk.compiler/com.sun.tools.javac.file=ALL-UNNAMED",
+                                 "--add-exports=java.base/java.lang.reflect=ALL-UNNAMED"
+        ]
+    }
+
+    compileTestJava {
+        options.compilerArgs += ["--enable-preview",
+                                 "--add-modules=jdk.incubator.vector",
+                                 "--add-exports=java.base/jdk.internal.ref=ALL-UNNAMED",
+                                 "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED",
+                                 "--add-exports=jdk.unsupported/sun.misc=ALL-UNNAMED",
+                                 "--add-exports=jdk.compiler/com.sun.tools.javac.file=ALL-UNNAMED",
+                                 "--add-exports=java.base/java.lang.reflect=ALL-UNNAMED"]
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Error Prone + NullAway — CI static bug gate (local opt-in):
+    // NullAway rejects violations only in @NullMarked code; legacy packages remain unchecked.
+    // Workflow coverage, local commands and package migration: docs/VERIFICATION.md.
+    // ═══════════════════════════════════════════════════════════════════════
+    if (project.hasProperty('errorProne')) {
+        apply plugin: 'net.ltgt.errorprone'
+
+        dependencies {
+            errorprone "com.google.errorprone:error_prone_core:2.54.0"
+            errorprone "com.uber.nullaway:nullaway:0.14.4"
+        }
+
+        tasks.withType(JavaCompile).configureEach {
+            dependsOn rootProject.tasks.named('verifyNullMarkedPackages')
+            // Error Prone forks javac: the daemon heap does not replace its 512 MiB default.
+            options.forkOptions.memoryMaximumSize = '2g'
+            if (name == 'compileTestJava') {
+                options.errorprone.option('NullAway:HandleTestAssertionLibraries', true)
+            }
+            options.errorprone {
+                disableWarningsInGeneratedCode = true
+                excludedPaths = '.*/build/generated/.*'
+                option('NullAway:OnlyNullMarked', true)
+                check('NullAway', CheckSeverity.ERROR)
+                // Upstream crash on generated literals (still in 2.51.0): https://github.com/google/error-prone/issues/6208
+                disable('StringConcatToTextBlock')
+                // Nodes/pages deliberately compare MemorySegments by reference: the question is
+                // "is this node backed by exactly this segment instance", not value equality —
+                // and identity is the cheap check on the hot path. Keep as a warning.
+                check('MemorySegmentReferenceEquality', CheckSeverity.WARN)
+            }
+        }
+    }
+
+    spotless {
+        // One rule, generally enforced: the sirix formatter profile. Ratcheting scopes the
+        // check to files changed since main, so legacy formatting debt never blocks a build
+        // and no repo-wide reformat is required.
+        ratchetFrom 'origin/main'
+        java {
+            // Files the profile does not rewrite. The ratchet is per file, not per line, so
+            // touching one symbol in a file whose legacy formatting differs from the profile
+            // reflows the whole file onto the diff. For ParallelScaleBenchMain — a benchmark
+            // runner with no specified behaviour and no test that executes it — those reflowed
+            // lines are changed main-source lines the CONV-202 mutation lane and the new-coverage
+            // gate must then judge, and CONV-202 leaves them unresolvable.
+            targetExclude "**/index/art/Abstract*Test.java",
+                          "**/index/art/NavigableKeySetStringTest.java",
+                          "**/index/art/acc/**",
+                          "**/query/bench/ParallelScaleBenchMain.java"
+            eclipse().configFile("${rootDir}/eclipse/sirix-formatter.xml")
+        }
+    }
+
+    mavenPublishing {
+        // SonatypeHost was removed in gradle-maven-publish-plugin 0.34.0; the Central
+        // Portal is the only supported host and automatic release is the boolean arg.
+        // -PmavenCentralStaged=true uploads and leaves the deployment validated but not public: the
+        // release workflow smoke-tests it first and releases it afterwards (OPS-105). Only 'true'
+        // and 'false' are accepted; 'false' releases automatically, as no property at all does.
+        final String staged = providers.gradleProperty('mavenCentralStaged').getOrElse('false')
+        if (staged != 'true' && staged != 'false') {
+            throw new GradleException("mavenCentralStaged must be 'true' or 'false', not '${staged}'")
+        }
+        publishToMavenCentral(staged == 'false')
+        signAllPublications()
+
+        pom {
+            name = "${project.name}"
+            description = "${project.description}"
+            url = "https://sirix.io"
+            licenses {
+                license {
+                    name = "New BSD"
+                    url = "http://www.opensource.org/licenses/bsd-license.php"
+                    comments = "3-clause BSD License"
+                }
+            }
+            scm {
+                connection = "scm:git:git@github.com:sirixdb/sirix.git"
+                developerConnection = "scm:git:git@github.com:sirixdb/sirix.git"
+                url = "https://github.com/sirixdb/sirix"
+            }
+            issueManagement {
+                url = "https://github.com/sirixdb/sirix/issues"
+                system = "GitHub Issues"
+            }
+            ciManagement {
+                system = "GitHub Actions"
+                url = "https://github.com/sirixdb/sirix/actions"
+            }
+            developers {
+                developer {
+                    id = "johanneslichtenberger"
+                    name = "Johannes Lichtenberger"
+                    email = "johannes.lichtenberger@sirix.io"
+                }
+            }
+        }
+    }
+
+    signing {
+        useGpgCmd()
+    }
+
+    configurations {
+        testArtifacts.extendsFrom testImplementation
+    }
+
+    task testsJar(type: Jar) {
+        archiveClassifier = 'tests'
+        zip64 = true
+        from(sourceSets.test.output)
+    }
+
+    artifacts {
+        testArtifacts testsJar
+    }
+
+    jar {
+        into("META-INF/maven/io.sirix/$project.name") {
+            from { generatePomFileForMavenPublication }
+            rename ".*", "pom.xml"
+        }
+    }
+
+    tasks.withType(JavaCompile).tap {
+        configureEach {
+            options.encoding = 'UTF-8'
+        }
+    }
+
+    test {
+        testLogging {
+            events "failed"
+            exceptionFormat "short"
+            // Opt-in only: the forked JVM's stdout/stderr is the only way to read the
+            // -Dsirix.*Diag route traces, and it is far too noisy to carry by default.
+            if (System.getenv("SIRIX_TEST_STREAMS") != null) {
+                showStandardStreams = true
+            }
+        }
+        // Re-print every failure at the END of the run: the GitHub Actions
+        // log API only serves a bounded tail, so per-test failure lines from
+        // early in a long run are unretrievable — this summary is not.
+        def failedTests = []
+        afterTest { desc, result ->
+            if (result.resultType == TestResult.ResultType.FAILURE) {
+                failedTests << "${desc.className} > ${desc.name}: ${result.exception?.toString()?.take(400)}"
+            }
+        }
+        afterSuite { desc, result ->
+            if (desc.parent == null && !failedTests.empty) {
+                println "\n===== FAILED TESTS (${failedTests.size()}) ====="
+                failedTests.each { println "FAILED-TEST: ${it}" }
+                println "===== END FAILED TESTS ====="
+            }
+        }
+        useJUnit()
+
+        // Flags that only pay off when profiling are opt-in: every forked test JVM otherwise
+        // pays for them up front. Pre-touching the whole initial heap costs seconds of start-up
+        // per fork, and debug-level GC logging is a steady stream of synchronous file writes —
+        // both are pure overhead on CI, where nobody reads the output.
+        //   SIRIX_TEST_PRETOUCH=1 -> -XX:+AlwaysPreTouch (stable timings for benchmark runs)
+        //   SIRIX_GC_LOG=1        -> debug-level GC log in g1.log plus -verbose:gc
+        final boolean preTouch = System.getenv("SIRIX_TEST_PRETOUCH") != null
+        final boolean gcLog = System.getenv("SIRIX_GC_LOG") != null
+        // Large pages only ever worked on the Linux boxes: macOS has no equivalent and Windows
+        // needs the "Lock pages in memory" privilege, which CI runners do not grant. Elsewhere
+        // the flag buys a JVM warning and nothing else.
+        final boolean largePages = System.getProperty("os.name").toLowerCase().contains("linux")
+
+        final List<String> testJvmArgs = ["--enable-preview",
+                 "--add-exports=java.base/jdk.internal.ref=ALL-UNNAMED",
+                 "--add-exports=java.base/sun.nio.ch=ALL-UNNAMED",
+                 "--add-exports=jdk.unsupported/sun.misc=ALL-UNNAMED",
+                 "--add-exports=jdk.compiler/com.sun.tools.javac.file=ALL-UNNAMED",
+                 "--add-opens=jdk.compiler/com.sun.tools.javac=ALL-UNNAMED",
+                 "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                 "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED",
+                 "--add-opens=java.base/java.io=ALL-UNNAMED",
+                 "--add-opens=java.base/java.util=ALL-UNNAMED",
+                 "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED",
+                "--enable-native-access=ALL-UNNAMED",
+                 "-XX:+UnlockDiagnosticVMOptions",
+                 "-XX:+DebugNonSafepoints",
+                 //"-XX:+UseShenandoahGC",
+                 "-XX:+UseZGC",
+//                 "-XX:+ZGenerational",
+                 "-XX:+HeapDumpOnOutOfMemoryError",
+                 //"-XX:HeapDumpPath=heapdump.hprof",
+                 "-XX:+UseStringDeduplication",
+                 //"-XX:MaxMetaspaceSize=3g",
+                 //"-XX:InitiatingHeapOccupancyPercent=20",
+                 //"-XX:MaxGCPauseMillis=60",
+                 "-XX:MaxDirectMemorySize=1g",
+                 "-XX:+UnlockExperimentalVMOptions",
+                 "-XX:ReservedCodeCacheSize=1000m",
+                 "-XX:+UnlockDiagnosticVMOptions",
+               //  "-XX:+PrintInlining",
+                 // NOTE: the long-carried "-Ddisable.single.threaded.check=true" flag was removed:
+                 // it is a Chronicle-Bytes property and nothing on the classpath reads it.
+                 "-XX:EliminateAllocationArraySizeLimit=1024"
+                /* "-XX:MaxInlineSize=500" */]
+        if (preTouch) {
+            testJvmArgs << "-XX:+AlwaysPreTouch"
+        }
+        if (largePages) {
+            testJvmArgs << "-XX:+UseLargePages"
+        }
+        if (gcLog) {
+            testJvmArgs.addAll(["-Xlog:gc*=debug:file=g1.log", "-verbose:gc"])
+        }
+        jvmArgs(testJvmArgs)
+
+        // A 5 GB initial heap per fork is right for the 16 GB Linux runners and a workstation,
+        // but wrong for the cross-platform lanes: the macOS runners have 7 GB total, so the
+        // committed heap plus the Gradle daemon puts the machine into swap before the first
+        // test runs. Those lanes pass -PtestHeapMin/-PtestHeapMax to size the fork down.
+        minHeapSize = (project.findProperty('testHeapMin') ?: '5g').toString()
+        maxHeapSize = (project.findProperty('testHeapMax') ?: '12g').toString()
+        // Allow override via env TMPDIR for sandboxed test execution and for CI lanes that need
+        // the scratch files on a specific volume. Blank is treated as unset — pointing
+        // java.io.tmpdir at an empty string would break every temp-file-creating test.
+        final String tmpDirOverride = System.getenv("TMPDIR")
+        if (tmpDirOverride != null && !tmpDirOverride.trim().isEmpty()) {
+            systemProperty 'java.io.tmpdir', tmpDirOverride
+        }
+        // Forward all sirix.* system properties from the gradle JVM to the test
+        // JVM so command-line flags like -Dsirix.valueElision.regionLookup.enable=true
+        // reach the page serializer/deserializer under test.
+        System.properties.findAll { it.key.startsWith("sirix.") }.each { k, v ->
+            systemProperty k, v
+        }
+    }
+}
+
+// PR mutation configuration is opt-in and never adds work to normal build/test task graphs.
+if (providers.gradleProperty('prMutationModule').isPresent()) {
+    apply from: "${rootDir}/gradle/pr-mutation.gradle"
+}

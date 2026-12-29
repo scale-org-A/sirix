@@ -1,0 +1,34 @@
+{
+  "key": "test",
+  "metadata": {
+    "nodeKey": 4,
+    "hash": "0000000000000000",
+    "type": "OBJECT_NAMED_ARRAY",
+    "lastModifiedRevision": 1,
+    "previousRevision": -1,
+    "descendantCount": 2,
+    "childCount": 2
+  },
+  "value": [
+    {
+      "metadata": {
+        "nodeKey": 5,
+        "hash": "0000000000000000",
+        "type": "STRING_VALUE",
+        "lastModifiedRevision": 1,
+        "previousRevision": -1
+      },
+      "value": "it works, again"
+    },
+    {
+      "metadata": {
+        "nodeKey": 6,
+        "hash": "0000000000000000",
+        "type": "BOOLEAN_VALUE",
+        "lastModifiedRevision": 1,
+        "previousRevision": -1
+      },
+      "value": true
+    }
+  ]
+}

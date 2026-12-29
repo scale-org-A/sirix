@@ -1,0 +1,86 @@
+package io.sirix.rest.crud
+
+import io.sirix.access.Databases
+import io.sirix.api.Database
+import io.sirix.api.NodeCursor
+import io.sirix.api.ResourceSession
+import io.vertx.core.http.HttpHeaders
+import io.vertx.ext.web.Route
+import io.vertx.ext.web.RoutingContext
+import io.vertx.kotlin.coroutines.coAwait
+import java.nio.file.Path
+
+abstract class AbstractHeadHandler< T : ResourceSession<*, *>> (
+        private val location: Path){
+    suspend fun handle(ctx: RoutingContext): Route {
+        val databaseName = ctx.pathParam("database")
+        val resource = ctx.pathParam("resource")
+
+        if (databaseName == null || resource == null) {
+            throw IllegalStateException("Database name and resource name must be given.")
+        }
+
+        PathValidation.validatePathParam(databaseName, "database")
+        PathValidation.validatePathParam(resource, "resource")
+
+        require(ctx.queryParam("diffAgainst").isEmpty()) { "HEAD does not support diffAgainst" }
+        DiffReadHandler.rejectWithoutDiff(ctx)
+        ctx.vertx().executeBlocking<Unit> {
+            head(databaseName, ctx, resource)
+        }.coAwait()
+
+        return ctx.currentRoute()!!
+    }
+    fun head(databaseName: String, ctx: RoutingContext, resource: String) {
+        // REST-203: same nodeId contract as GET. Parse before any I/O; a malformed value is a 400.
+        val nodeId: Long? = ctx.queryParam("nodeId").getOrNull(0)?.let { requireLongParam("nodeId", it) }
+
+        // Check if database exists first
+        val dbPath = location.resolve(databaseName)
+        if (!Databases.existsDatabase(dbPath)) {
+            ctx.response().setStatusCode(404).end()
+            return
+        }
+        val revision = ctx.queryParam("revision").getOrNull(0)
+        val revisionTimestamp = ctx.queryParam("revision-timestamp").getOrNull(0)
+
+        val database = openDatabase(location.resolve(databaseName))
+
+        database.use {
+            // Check if resource exists - return 404 if not
+            if (!database.existsResource(resource)) {
+                ctx.response().setStatusCode(404).end()
+                return
+            }
+
+            val manager = database.beginResourceSession(resource)
+
+            manager.use {
+                ctx.response().putHeader(HttpHeaders.ETAG, eTagOf(manager, revision, revisionTimestamp, nodeId))
+            }
+        }
+
+        ctx.response().end()
+    }
+
+    /**
+     * REST-205: the token of the revision actually served, the one a revision number, a timestamp
+     * or the default selection resolved to. It does not depend on the resource's hash configuration.
+     * A `nodeId` selects no other token, but it must exist in that revision, as for GET.
+     */
+    private fun eTagOf(manager: T, revision: String?, revisionTimestamp: String?, nodeId: Long?): String {
+        // The two single-revision selectors HEAD declares, `revision` and `revision-timestamp`, go
+        // through the resolver GET uses for them: a revision outside [1, most recent] and a
+        // timestamp in another zone must resolve, or be refused, identically on both, or HEAD hands
+        // out the token of a revision GET never serves. HEAD declares and resolves no other
+        // selector; the range selectors GET honours (start-revision/end-revision and their
+        // timestamp forms) are https://github.com/sirixdb/sirix/issues/1659.
+        val revisionNumber = Revisions.getRevisionNumber(revision, revisionTimestamp, manager)[0]
+        if (nodeId != null) {
+            manager.beginNodeReadOnlyTrx(revisionNumber).use { rtx -> (rtx as NodeCursor).moveToOrNotFound(nodeId) }
+        }
+        return ConditionalToken.entityTag(manager.resourceConfig, revisionNumber)
+    }
+
+    abstract fun openDatabase(dbFile: Path): Database<T>
+}
